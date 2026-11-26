@@ -62,3 +62,7 @@ Each step below builds on the code of the steps before it, and each new model wi
 - [ ] **XGBoost-style boosting.** This step will match XGBoost (Extreme Gradient Boosting).
 - [ ] **Histogram gradient boosting.** This step will match scikit-learn's `HistGradientBoostingRegressor` and `HistGradientBoostingClassifier`.
 - [ ] **LightGBM-style boosting.** This step will match LightGBM (Light Gradient Boosting Machine).
+
+## License
+
+pytensor-trees is released under the Apache License, Version 2.0. The full text is in the [LICENSE](LICENSE) file.
