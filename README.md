@@ -10,6 +10,8 @@ pytensor-trees implements tree-based machine learning models as [PyTensor](https
 | `DecisionTreeClassifier` | scikit-learn's `DecisionTreeClassifier` |
 | `RandomForestRegressor` | scikit-learn's `RandomForestRegressor` |
 | `RandomForestClassifier` | scikit-learn's `RandomForestClassifier` |
+| `GradientBoostingRegressor` | scikit-learn's `GradientBoostingRegressor` with squared error |
+| `GradientBoostingClassifier` | scikit-learn's `GradientBoostingClassifier` with log loss |
 
 Every estimator accepts the setting `max_bins`. When it is set, the split search groups each feature's values into at most that many bins, which is the histogram method that XGBoost (Extreme Gradient Boosting) and LightGBM (Light Gradient Boosting Machine) use.
 
@@ -39,11 +41,11 @@ forest.fit(X_train, y_train)
 probabilities = forest.predict_proba(X_test)
 ```
 
-The notebook [examples/random_forest_example.ipynb](examples/random_forest_example.ipynb) shows a longer example. It compares the forest with scikit-learn's forest on the same data.
+The notebook [examples/random_forest_example.ipynb](examples/random_forest_example.ipynb) shows a longer example. It compares the forest with scikit-learn's forest on the same data. The notebook [examples/gradient_boosting_example.ipynb](examples/gradient_boosting_example.ipynb) does the same for `GradientBoostingClassifier`.
 
 ## How it works
 
-The shape of a PyTensor graph is fixed before the graph runs, but a usual decision tree's shape depends on the data. Each tree is therefore grown as a complete binary tree, one level at a time, up to `max_depth` levels. A node that has nothing to gain from splitting keeps all of its rows in one child. A random forest runs this tree-fitting graph once for each tree with `pytensor.scan`. Its random choices are drawn in NumPy and passed into the graph as ordinary inputs, so the graph itself is deterministic.
+The shape of a PyTensor graph is fixed before the graph runs, but a usual decision tree's shape depends on the data. Each tree is therefore grown as a complete binary tree, one level at a time, up to `max_depth` levels. A node that has nothing to gain from splitting keeps all of its rows in one child. A random forest runs this tree-fitting graph once for each tree with `pytensor.scan`. Its random choices are drawn in NumPy and passed into the graph as ordinary inputs, so the graph itself is deterministic. Gradient boosting fits its stages one after another, because each stage needs the predictions of the stages before it. Its graph therefore loops over the stages with `pytensor.scan` and carries the predictions from one step of the loop to the next. Each stage grows its trees with the random forest's weighted tree, fitted to the negative gradient of the loss, and gives each leaf the value of one Newton step, as scikit-learn does.
 
 The current version has three limits. The tree depth is fixed when the graph is compiled. Missing values are not supported. There are no minimum leaf size settings.
 
@@ -58,7 +60,7 @@ Each step below builds on the code of the steps before it, and each new model wi
 - [x] **Decision trees.** Regression and classification trees work and match scikit-learn.
 - [x] **Random forests.** Forests with bootstrap samples and random feature subsets work and match scikit-learn.
 - [x] **Binned split search.** Binning is available for both trees and forests through the `max_bins` setting.
-- [ ] **Classic gradient boosting.** This step will match scikit-learn's `GradientBoostingRegressor` and `GradientBoostingClassifier`.
+- [x] **Classic gradient boosting.** Gradient boosting with squared error and log loss, subsamples, and random feature subsets works and matches scikit-learn's `GradientBoostingRegressor` and `GradientBoostingClassifier`.
 - [ ] **XGBoost-style boosting.** This step will match XGBoost (Extreme Gradient Boosting).
 - [ ] **Histogram gradient boosting.** This step will match scikit-learn's `HistGradientBoostingRegressor` and `HistGradientBoostingClassifier`.
 - [ ] **LightGBM-style boosting.** This step will match LightGBM (Light Gradient Boosting Machine).
