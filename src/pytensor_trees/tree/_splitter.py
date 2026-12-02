@@ -14,6 +14,16 @@ the rows of each bin in a histogram instead of walking through every sorted row.
 of the sorted features: valid_split_gaps marks the gaps between bins, and split_thresholds reads the largest value
 that may go left from the bin edges. Every other function works on bins without any change.
 
+The grouped split search is a third way to find the counts and sums of every candidate split, which the
+XGBoost-style boosting of the subpackage xgb uses. left_right_statistics gives every node its own copy of every sorted
+row, so its arrays grow with the number of nodes on the level. The grouped split search instead keeps the rows of
+every feature ordered by node, and by the feature's value within each node. Each node then holds one contiguous block
+of positions, the same block in every feature, and one running sum per feature gives the sums on both sides of every
+gap of every node at once. Its arrays have shape (n, F) and (n, F, T) instead of (n, F, K) and (n, F, K, T). At the
+root, the grouped order is the order from sort_features. On every level, node_blocks finds each node's block,
+grouped_left_right_statistics adds up the targets, grouped_valid_gaps marks the gaps, and block_maxima finds the best
+score of every node and feature. regroup_sorted_order then builds the next level's grouped order without sorting.
+
 In the shapes in the docstrings, n is the number of rows, F is the number of features, T is the number of target
 columns, K is the number of nodes on the current level, and B is the number of bins per feature.
 """
@@ -351,3 +361,230 @@ def split_thresholds(X, X_sorted, member, position, feature, has_split):
     midpoint = pt.switch(pt.eq(midpoint, right_min), left_max, midpoint)
     threshold = pt.switch(has_split, midpoint, np.inf)
     return threshold
+
+
+def node_blocks(grouped, node, n_nodes):
+    """Find the block of positions that each node holds in the grouped order.
+
+    Parameters
+    ----------
+    grouped : int tensor of shape (n, F)
+        The grouped order. Column f holds the row indices ordered by node,
+        and by feature f within each node. At the root, it is the order from
+        sort_features, and regroup_sorted_order builds it for later levels.
+    node : int tensor of shape (n,)
+        The node that each row belongs to on the current level.
+    n_nodes : int
+        The number of nodes on the current level, K.
+
+    Returns
+    -------
+    node_at : int tensor of shape (n,)
+        The node of the row at each position. Every column has the same
+        blocks, so the node of a position does not depend on the feature.
+    starts, ends : int tensors of shape (K,)
+        Node k holds the positions starts[k] through ends[k] - 1 of every
+        column. An empty node has starts[k] == ends[k].
+    """
+    grouped = pt.as_tensor_variable(grouped)
+    node = pt.as_tensor_variable(node)
+    counts = pt.inc_subtensor(pt.zeros((n_nodes,), dtype="int64")[node], 1)
+    ends = pt.cumsum(counts)
+    starts = ends - counts
+    node_at = node[grouped[:, 0]]
+    return node_at, starts, ends
+
+
+def grouped_left_right_statistics(grouped, node_at, starts, ends, weight, Y):
+    """Count and sum the targets on both sides of every gap, with each node's rows in one block.
+
+    The outputs have the same meaning as those of left_right_statistics,
+    but each position belongs to only one node, node_at[i], so the node
+    axis is gone. The left side of position i holds the rows of its node's
+    block up to and including position i, and the right side holds the rest
+    of the block. One running sum per feature serves every node: the sum
+    over a block's first rows is the running sum at the end of those rows
+    minus the running sum just before the block.
+
+    Parameters
+    ----------
+    grouped : int tensor of shape (n, F)
+        The grouped order, as in node_blocks.
+    node_at, starts, ends : int tensors
+        The outputs of node_blocks.
+    weight : float tensor of shape (n,)
+        The weight of each row. A row with weight 0 adds nothing.
+    Y : float tensor of shape (n, T)
+        The target matrix.
+
+    Returns
+    -------
+    count_left : float tensor of shape (n, F)
+        The total weight of the rows of node node_at[i] at positions
+        starts[node_at[i]] through i of feature f.
+    sum_left : float tensor of shape (n, F, T)
+        The weighted sum of Y over those same rows.
+    count_right : float tensor of shape (n, F)
+        The total weight of the rows of the same node after position i.
+    sum_right : float tensor of shape (n, F, T)
+        The weighted sum of Y over those same rows.
+    node_sums : float tensor of shape (K, T)
+        The weighted sum of Y over each node's rows, read from feature 0.
+    """
+    grouped = pt.as_tensor_variable(grouped)
+    node_at = pt.as_tensor_variable(node_at)
+    starts = pt.as_tensor_variable(starts)
+    ends = pt.as_tensor_variable(ends)
+    weight = pt.as_tensor_variable(weight)
+    Y = pt.as_tensor_variable(Y)
+    n_features, n_targets = grouped.shape[1], Y.shape[1]
+
+    # A leading row of zeros lets the sum before a block be read at row starts[k], also when starts[k] is 0.
+    cum_count = pt.concatenate(
+        [
+            pt.zeros((1, n_features), dtype=weight.dtype),
+            pt.cumsum(weight[grouped], axis=0),
+        ]
+    )
+    weighted = weight[:, None] * Y
+    cum_sum = pt.concatenate(
+        [
+            pt.zeros((1, n_features, n_targets), dtype=weighted.dtype),
+            pt.cumsum(weighted[grouped], axis=0),
+        ]
+    )
+    first, stop = starts[node_at], ends[node_at]  # The block of each position's node.
+    count_left = cum_count[1:] - cum_count[first]
+    sum_left = cum_sum[1:] - cum_sum[first]
+    count_right = cum_count[stop] - cum_count[1:]
+    sum_right = cum_sum[stop] - cum_sum[1:]
+    node_sums = cum_sum[ends, 0] - cum_sum[starts, 0]
+    return count_left, sum_left, count_right, sum_right, node_sums
+
+
+def grouped_valid_gaps(X_grouped, node_at):
+    """Mark the positions of the grouped order where a threshold can be placed.
+
+    Parameters
+    ----------
+    X_grouped : tensor of shape (n, F)
+        The feature values in the grouped order, which is
+        take_along_axis(X, grouped, axis=0).
+    node_at : int tensor of shape (n,)
+        The node of each position, from node_blocks.
+
+    Returns
+    -------
+    valid_gap : bool tensor of shape (n, F)
+        valid_gap[i, f] is True when positions i and i + 1 belong to the
+        same node and X_grouped[i, f] < X_grouped[i + 1, f]. The last
+        position of every block is False, because no value of its node
+        follows it.
+    """
+    X_grouped = pt.as_tensor_variable(X_grouped)
+    node_at = pt.as_tensor_variable(node_at)
+    same_node = pt.eq(node_at[:-1], node_at[1:])[:, None]
+    differs = pt.lt(X_grouped[:-1], X_grouped[1:]) & same_node
+    last_row = pt.zeros((1, X_grouped.shape[1]), dtype="bool")
+    valid_gap = pt.concatenate([differs, last_row], axis=0)
+    return valid_gap
+
+
+def block_maxima(score, starts, ends, n_nodes):
+    """Find the best score of every node and feature within the node's block, and its first position.
+
+    The work grows with n * F, not with n * F * K, because each node reads
+    only its own block. The graph holds one slice for each node, so its size
+    grows with the number of nodes.
+
+    Parameters
+    ----------
+    score : float tensor of shape (n, F)
+        A score for every position and feature, where higher is better and
+        -inf marks a split that is not allowed.
+    starts, ends : int tensors of shape (K,)
+        The blocks of the nodes, from node_blocks.
+    n_nodes : int
+        The number of nodes on the current level, K.
+
+    Returns
+    -------
+    best_score : float tensor of shape (K, F)
+        The largest score in each node's block for each feature, or -inf for
+        an empty node.
+    best_position : int tensor of shape (K, F)
+        The first position of that score in the grouped order, which is the
+        smallest threshold among equal scores. An empty node gets a valid but
+        meaningless position.
+    """
+    score = pt.as_tensor_variable(score)
+    starts = pt.as_tensor_variable(starts)
+    ends = pt.as_tensor_variable(ends)
+    n = score.shape[0]
+    # An empty node reads a padding row of -inf instead of an empty slice, whose maximum is undefined.
+    padded = pt.concatenate(
+        [score, pt.full((1, score.shape[1]), -np.inf, dtype=score.dtype)]
+    )
+    best_scores, best_positions = [], []
+    for k in range(n_nodes):
+        empty = pt.eq(starts[k], ends[k])
+        first = pt.switch(empty, n, starts[k])
+        stop = pt.switch(empty, n + 1, ends[k])
+        block = padded[first:stop]
+        best_scores.append(pt.max(block, axis=0))
+        # The padding row lies one past the last position, so the minimum keeps every position inside the score.
+        best_positions.append(pt.minimum(first + pt.argmax(block, axis=0), n - 1))
+    best_score = pt.stack(best_scores)
+    best_position = pt.stack(best_positions)
+    return best_score, best_position
+
+
+def regroup_sorted_order(grouped, node_at, starts, child, n_children):
+    """Build the grouped order of the next level from the grouped order of the current level.
+
+    Node k's block splits into the block of its left child 2k, followed by
+    the block of its right child 2k + 1, and each child keeps the order of
+    its rows. So a row's next position is the start of its child's block
+    plus the number of rows before it, in its node's block, that go to the
+    same child. The result equals a stable sort of every column by child,
+    but it needs only running sums, not a sort.
+
+    Parameters
+    ----------
+    grouped : int tensor of shape (n, F)
+        The grouped order of the current level.
+    node_at, starts : int tensors
+        The outputs of node_blocks for the current level.
+    child : int tensor of shape (n,)
+        Each row's node on the next level, from route_to_children.
+    n_children : int
+        The number of nodes on the next level, which is 2 * K.
+
+    Returns
+    -------
+    grouped_next : int tensor of shape (n, F)
+        The grouped order of the next level.
+    """
+    grouped = pt.as_tensor_variable(grouped)
+    node_at = pt.as_tensor_variable(node_at)
+    starts = pt.as_tensor_variable(starts)
+    child = pt.as_tensor_variable(child)
+    n, n_features = grouped.shape[0], grouped.shape[1]
+    columns = pt.arange(n_features)[None, :]
+
+    child_at = child[grouped]  # The child of the row at every position, shape (n, F).
+    counts = pt.inc_subtensor(pt.zeros((n_children,), dtype="int64")[child], 1)
+    child_starts = pt.cumsum(counts) - counts
+    goes_right = child_at % 2
+    # right_before[i] counts the rows that go right at the positions before i.
+    right_before = pt.cumsum(goes_right, axis=0) - goes_right
+    block_start = starts[node_at][:, None]
+    right_rank = right_before - right_before[block_start, columns]
+    left_rank = (pt.arange(n)[:, None] - block_start) - right_rank
+    rank = pt.switch(goes_right, right_rank, left_rank)
+    new_position = child_starts[child_at] + rank
+    grouped_next = pt.set_subtensor(
+        pt.zeros_like(grouped)[new_position, columns + pt.zeros_like(new_position)],
+        grouped,
+    )
+    return grouped_next

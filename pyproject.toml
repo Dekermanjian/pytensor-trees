@@ -24,7 +24,8 @@ dev = [
     "pytest>=9.2.0",
     "scikit-learn>=1.9.1",
     "ruff",
-    "pre-commit"
+    "pre-commit",
+    "xgboost>=3.4.1",
 ]
 
 [build-system]
