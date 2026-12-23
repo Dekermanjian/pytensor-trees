@@ -50,5 +50,12 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.0
       - name: Install the package and the dev dependencies from the lockfile
         run: uv sync --locked
+      - name: Cache PyTensor's compiled code
+        uses: actions/cache@v6
+        with:
+          path: ~/.pytensor
+          key: pytensor-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('src/**', 'tests/**') }}
+          restore-keys: |
+            pytensor-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-
       - name: Run the tests
-        run: uv run --locked pytest
+        run: uv run --locked pytest -n auto --dist loadfile

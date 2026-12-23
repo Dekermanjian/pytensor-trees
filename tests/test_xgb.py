@@ -9,6 +9,9 @@ XGBoost computes its gradients, leaf values, and predictions in 32-bit floats, w
 floatX, which is 64-bit by default. The tests therefore compare thresholds as 32-bit floats, and leaf values, gains,
 metrics, and predictions with tolerances of about 1e-5. As in the other test files, the features are rounded to
 float32 first, so that both libraries see the same numbers.
+
+Most tests fit through the fixture fit_shared of conftest.py, which keeps one estimator for each graph structure and
+refits it with each test's settings, so that the module compiles each structure only once.
 """
 
 import json
@@ -127,12 +130,12 @@ def classification_data():
     return X.astype("float32").astype("float64"), y
 
 
-def test_regressor_matches_xgboost(regression_data):
+def test_regressor_matches_xgboost(regression_data, fit_shared):
     """Every tree, the training metric after every round, and every prediction match XGBoost's."""
     X, y, X_new = regression_data
     settings = {"n_estimators": N_ESTIMATORS, "max_depth": MAX_DEPTH}
     theirs = fit_xgboost(xgboost.XGBRegressor, X, y, **settings)
-    ours = XGBRegressor(**settings).fit(X, y)
+    ours = fit_shared(XGBRegressor, X, y, **settings)
 
     assert_same_trees(ours, theirs, MAX_DEPTH)
     np.testing.assert_allclose(ours.init_, [y.mean()], atol=1e-12)
@@ -144,14 +147,14 @@ def test_regressor_matches_xgboost(regression_data):
 
 
 @pytest.mark.parametrize("n_classes", [2, 3])
-def test_classifier_matches_xgboost(classification_data, n_classes):
+def test_classifier_matches_xgboost(classification_data, fit_shared, n_classes):
     """With two or three classes, the trees, the metric, and the probabilities match XGBoost's."""
     X, y = classification_data
     if n_classes == 2:
         y = (y == 1).astype(int)
     settings = {"n_estimators": N_ESTIMATORS, "max_depth": MAX_DEPTH}
     theirs = fit_xgboost(xgboost.XGBClassifier, X, y, **settings)
-    ours = XGBClassifier(**settings).fit(X, y)
+    ours = fit_shared(XGBClassifier, X, y, **settings)
 
     assert_same_trees(ours, theirs, MAX_DEPTH)
     metric = theirs.evals_result()["validation_0"][METRICS[ours.loss_]]
@@ -172,12 +175,12 @@ def test_classifier_matches_xgboost(classification_data, n_classes):
         {"reg_lambda": 5.0, "learning_rate": 0.1},
     ],
 )
-def test_regularization_matches_xgboost(regression_data, settings):
+def test_regularization_matches_xgboost(regression_data, fit_shared, settings):
     """Each regularization setting changes the trees in the same way as in XGBoost."""
     X, y, X_new = regression_data
     settings = {"n_estimators": N_ESTIMATORS, "max_depth": MAX_DEPTH, **settings}
     theirs = fit_xgboost(xgboost.XGBRegressor, X, y, **settings)
-    ours = XGBRegressor(**settings).fit(X, y)
+    ours = fit_shared(XGBRegressor, X, y, **settings)
 
     assert_same_trees(ours, theirs, MAX_DEPTH)
     np.testing.assert_allclose(
@@ -185,12 +188,16 @@ def test_regularization_matches_xgboost(regression_data, settings):
     )
 
 
-def test_gamma_prunes_from_the_bottom_up(regression_data):
+def test_gamma_prunes_from_the_bottom_up(regression_data, fit_shared):
     """A large gamma removes splits, and a split survives only when its gain or a gain below it reaches gamma."""
     X, y, _ = regression_data
-    ours = XGBRegressor(n_estimators=3, max_depth=MAX_DEPTH, gamma=3.0).fit(X, y)
-    unpruned = XGBRegressor(n_estimators=1, max_depth=MAX_DEPTH).fit(X, y)
-    assert (ours.features_[0, 0] >= 0).sum() < (unpruned.features_[0, 0] >= 0).sum()
+    # Both fits share one estimator, so the unpruned tree's number of splits is kept before the second fit.
+    unpruned = fit_shared(XGBRegressor, X, y, n_estimators=1, max_depth=MAX_DEPTH)
+    n_unpruned_splits = (unpruned.features_[0, 0] >= 0).sum()
+    ours = fit_shared(
+        XGBRegressor, X, y, n_estimators=3, max_depth=MAX_DEPTH, gamma=3.0
+    )
+    assert (ours.features_[0, 0] >= 0).sum() < n_unpruned_splits
     for g in range(2**MAX_DEPTH - 1):
         if ours.features_[0, 0, g] < 0:
             continue
@@ -204,7 +211,7 @@ def test_gamma_prunes_from_the_bottom_up(regression_data):
         assert max(below) >= 3.0
 
 
-def test_one_round_without_penalties_is_a_decision_tree(regression_data):
+def test_one_round_without_penalties_is_a_decision_tree(regression_data, fit_shared):
     """With reg_lambda and min_child_weight 0 and the learning rate 1, one round predicts what a decision tree predicts.
 
     Without the penalty, the gain of a split is the decision tree's score of
@@ -214,8 +221,8 @@ def test_one_round_without_penalties_is_a_decision_tree(regression_data):
     """
     X, y, X_new = regression_data
     settings = {"reg_lambda": 0.0, "min_child_weight": 0.0, "learning_rate": 1.0}
-    boosted = XGBRegressor(n_estimators=1, max_depth=3, **settings).fit(X, y)
-    tree = DecisionTreeRegressor(max_depth=3).fit(X, y)
+    boosted = fit_shared(XGBRegressor, X, y, n_estimators=1, max_depth=3, **settings)
+    tree = fit_shared(DecisionTreeRegressor, X, y, max_depth=3)
 
     np.testing.assert_array_equal(boosted.features_[0, 0], tree.features_)
     np.testing.assert_array_equal(boosted.thresholds_[0, 0], tree.thresholds_)
@@ -223,24 +230,26 @@ def test_one_round_without_penalties_is_a_decision_tree(regression_data):
 
 
 def test_binned_search_with_one_bin_per_value_matches_exact_search(
-    classification_data,
+    classification_data, fit_shared
 ):
     """With at least as many bins as rows, the binned model is the exact model."""
     X, y = classification_data
-    exact = XGBClassifier(n_estimators=5, max_depth=MAX_DEPTH).fit(X, y)
-    binned = XGBClassifier(n_estimators=5, max_depth=MAX_DEPTH, max_bins=len(X))
-    binned.fit(X, y)
+    exact = fit_shared(XGBClassifier, X, y, n_estimators=5, max_depth=MAX_DEPTH)
+    binned = fit_shared(
+        XGBClassifier, X, y, n_estimators=5, max_depth=MAX_DEPTH, max_bins=len(X)
+    )
 
     np.testing.assert_array_equal(binned.features_, exact.features_)
     np.testing.assert_array_equal(binned.thresholds_, exact.thresholds_)
     np.testing.assert_allclose(binned.leaf_values_, exact.leaf_values_, atol=1e-12)
 
 
-def test_binned_search_matches_xgboost_on_the_bin_indices(regression_data):
+def test_binned_search_matches_xgboost_on_the_bin_indices(regression_data, fit_shared):
     """With fewer bins, every tree splits like XGBoost's exact method fitted to the bin of every value."""
     X, y, _ = regression_data
-    ours = XGBRegressor(n_estimators=N_ESTIMATORS, max_depth=MAX_DEPTH, max_bins=16)
-    ours.fit(X, y)
+    ours = fit_shared(
+        XGBRegressor, X, y, n_estimators=N_ESTIMATORS, max_depth=MAX_DEPTH, max_bins=16
+    )
     X_binned = bin_features(X, ours.bin_edges_).astype("float64")
     theirs = fit_xgboost(
         xgboost.XGBRegressor,
@@ -264,19 +273,26 @@ def test_binned_search_matches_xgboost_on_the_bin_indices(regression_data):
 
 
 def test_refit_with_another_number_of_classes_recompiles(classification_data):
-    """A classifier fitted to two classes and then to three classes switches its loss and its graphs."""
+    """A classifier fitted to two classes and then to three classes switches its loss and its graphs.
+
+    The test needs its own estimator, because it checks that one estimator switches its graphs. It uses MAX_DEPTH,
+    as the other classifier tests do, because the process can then reuse the code that they compiled.
+    """
     X, y = classification_data
-    model = XGBClassifier(n_estimators=3, max_depth=2)
+    n_nodes = 2**MAX_DEPTH - 1
+    model = XGBClassifier(n_estimators=3, max_depth=MAX_DEPTH)
     model.fit(X, y == 0)
     assert model.loss_ == "binomial"
-    assert model.features_.shape == (3, 1, 3)
+    assert model.features_.shape == (3, 1, n_nodes)
     model.fit(X, y)
     assert model.loss_ == "multinomial"
-    assert model.features_.shape == (3, 3, 3)
+    assert model.features_.shape == (3, 3, n_nodes)
     assert model.predict_proba(X).shape == (len(X), 3)
 
 
-def test_random_settings_are_reproducible_and_respect_the_samples(regression_data):
+def test_random_settings_are_reproducible_and_respect_the_samples(
+    regression_data, fit_shared
+):
     """The same seed gives the same model, and with one feature per node each split uses that node's feature."""
     X, y, _ = regression_data
     settings = {
@@ -286,19 +302,24 @@ def test_random_settings_are_reproducible_and_respect_the_samples(regression_dat
         "colsample_bynode": 0.25,
         "random_state": 3,
     }
-    first = XGBRegressor(**settings).fit(X, y)
-    second = XGBRegressor(**settings).fit(X, y)
-    np.testing.assert_array_equal(first.features_, second.features_)
-    np.testing.assert_array_equal(first.leaf_values_, second.leaf_values_)
-    assert first.n_node_features_ == 1
+    # Both fits share one estimator, so the first fit's arrays are copied before the second fit.
+    first = fit_shared(XGBRegressor, X, y, **settings)
+    first_features, first_leaf_values = (
+        first.features_.copy(),
+        first.leaf_values_.copy(),
+    )
+    second = fit_shared(XGBRegressor, X, y, **settings)
+    np.testing.assert_array_equal(first_features, second.features_)
+    np.testing.assert_array_equal(first_leaf_values, second.leaf_values_)
+    assert second.n_node_features_ == 1
 
     # Redraw the same random numbers as fit, to see which feature each node sampled.
     rng = np.random.default_rng(3)
     draw_row_weights(rng, 5, 1, len(X), 0.6)
     ranks = rng.permuted(np.broadcast_to(np.arange(4), (5, 7, 4)), axis=-1)
-    split = first.features_[:, 0] >= 0
+    split = first_features[:, 0] >= 0
     sampled_feature = np.argmin(ranks, axis=-1)
-    np.testing.assert_array_equal(first.features_[:, 0][split], sampled_feature[split])
+    np.testing.assert_array_equal(first_features[:, 0][split], sampled_feature[split])
 
 
 def test_gradient_and_hessian():

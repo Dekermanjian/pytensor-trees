@@ -68,7 +68,7 @@ The current version has four limits. The level-wise models fix the tree depth wh
 
 ## Development
 
-Run the tests with `uv run pytest`. The tests need scikit-learn and XGBoost, which `uv sync` installs as part of the development dependencies.
+Run the tests with `uv run pytest`. The tests need scikit-learn and XGBoost, which `uv sync` installs as part of the development dependencies. Most of the test time goes to compiling the model graphs, and PyTensor keeps the compiled code in `~/.pytensor`, so the first run on a machine takes several minutes and later runs take about a minute. To run the test files in parallel, one worker process per CPU core, use `uv run pytest -n auto --dist loadfile`, as the continuous integration (CI) workflow does. The option `--dist loadfile` keeps all the tests of a file on one worker, so that the estimators that those tests share compile each graph only once.
 
 ## Roadmap
 

@@ -26,6 +26,7 @@ dev = [
     "ruff",
     "pre-commit",
     "xgboost>=3.4.1",
+    "pytest-xdist>=3.9.0",
 ]
 
 [build-system]
