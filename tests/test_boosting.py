@@ -12,6 +12,9 @@ would make the trees differ even though both are correct.
 scikit-learn does not keep the subsample of each stage. It draws them with the function _random_sample_mask from the
 same random generator that its trees use to break ties, and each tree draws one number from that generator. The
 helper sklearn_subsample_weights replays those draws to recover the subsamples.
+
+Most tests fit through the fixture fit_shared of conftest.py, which keeps one estimator for each graph structure and
+refits it with each test's settings, so that the module compiles each structure only once.
 """
 
 import numpy as np
@@ -121,26 +124,33 @@ def regression_data():
 
 @pytest.fixture(scope="module")
 def classification_data():
-    """Return training rows and three-class labels for the classification tests."""
+    """Return training rows and three-class labels for the classification tests.
+
+    With random_state=56, no node of scikit-learn's trees, with two or with three classes, has a second candidate
+    split whose score is within a relative 1e-9 of the best score. The earlier random_state=6 gave one node of 4 rows
+    where three features had exactly the same best score. Rounding then decided the split, so the test passed or
+    failed depending on how Numba had compiled the code.
+    """
     X, y = make_classification(
         n_samples=1000,
         n_features=4,
         n_informative=3,
         n_redundant=0,
         n_classes=3,
-        random_state=6,
+        random_state=56,
     )
     return X.astype("float32").astype("float64"), y
 
 
-def test_regressor_matches_sklearn(regression_data):
+def test_regressor_matches_sklearn(regression_data, fit_shared):
     """Every tree, the training loss after every stage, and every prediction match scikit-learn's."""
     X, y, X_new = regression_data
     theirs = SklearnGradientBoostingRegressor(
         n_estimators=N_ESTIMATORS, max_depth=MAX_DEPTH, random_state=0
     ).fit(X, y)
-    ours = GradientBoostingRegressor(n_estimators=N_ESTIMATORS, max_depth=MAX_DEPTH)
-    ours.fit(X, y)
+    ours = fit_shared(
+        GradientBoostingRegressor, X, y, n_estimators=N_ESTIMATORS, max_depth=MAX_DEPTH
+    )
 
     assert_same_trees(ours, theirs, MAX_DEPTH)
     np.testing.assert_allclose(ours.init_, [theirs.init_.constant_[0, 0]], atol=1e-12)
@@ -153,7 +163,7 @@ def test_regressor_matches_sklearn(regression_data):
 
 
 @pytest.mark.parametrize("n_classes", [2, 3])
-def test_classifier_matches_sklearn(classification_data, n_classes):
+def test_classifier_matches_sklearn(classification_data, fit_shared, n_classes):
     """With two or three classes, the trees, the losses, and the probabilities match scikit-learn's."""
     X, y = classification_data
     if n_classes == 2:
@@ -161,8 +171,9 @@ def test_classifier_matches_sklearn(classification_data, n_classes):
     theirs = SklearnGradientBoostingClassifier(
         n_estimators=N_ESTIMATORS, max_depth=MAX_DEPTH, random_state=0
     ).fit(X, y)
-    ours = GradientBoostingClassifier(n_estimators=N_ESTIMATORS, max_depth=MAX_DEPTH)
-    ours.fit(X, y)
+    ours = fit_shared(
+        GradientBoostingClassifier, X, y, n_estimators=N_ESTIMATORS, max_depth=MAX_DEPTH
+    )
 
     assert_same_trees(ours, theirs, MAX_DEPTH)
     np.testing.assert_array_equal(ours.classes_, theirs.classes_)
@@ -178,7 +189,7 @@ def test_classifier_matches_sklearn(classification_data, n_classes):
     np.testing.assert_array_equal(ours.predict(X), theirs.predict(X))
 
 
-def test_regressor_matches_sklearn_with_same_subsamples(regression_data):
+def test_regressor_matches_sklearn_with_same_subsamples(regression_data, fit_shared):
     """Given scikit-learn's subsamples, every tree and the in-subsample training loss match scikit-learn's."""
     X, y, X_new = regression_data
     theirs = SklearnGradientBoostingRegressor(
@@ -186,10 +197,15 @@ def test_regressor_matches_sklearn_with_same_subsamples(regression_data):
     ).fit(X, y)
     weights = sklearn_subsample_weights(theirs, len(X))
     ranks = every_feature_in_order(N_ESTIMATORS, 1, MAX_DEPTH, X.shape[1])
-    ours = GradientBoostingRegressor(
-        n_estimators=N_ESTIMATORS, max_depth=MAX_DEPTH, subsample=0.7
+    ours = fit_shared(
+        GradientBoostingRegressor,
+        X,
+        y,
+        draws=(weights, ranks),
+        n_estimators=N_ESTIMATORS,
+        max_depth=MAX_DEPTH,
+        subsample=0.7,
     )
-    ours._fit_with_draws(X, y, weights, ranks)
 
     assert_same_trees(ours, theirs, MAX_DEPTH)
     np.testing.assert_allclose(
@@ -200,7 +216,9 @@ def test_regressor_matches_sklearn_with_same_subsamples(regression_data):
     )
 
 
-def test_one_stage_with_learning_rate_one_is_a_decision_tree(regression_data):
+def test_one_stage_with_learning_rate_one_is_a_decision_tree(
+    regression_data, fit_shared
+):
     """The mean plus one full tree fitted to the residuals predicts what a decision tree predicts.
 
     Subtracting the mean changes every split score of a node by the same
@@ -209,10 +227,10 @@ def test_one_stage_with_learning_rate_one_is_a_decision_tree(regression_data):
     them differently, so the test stays at depth 3, where no such tie occurs.
     """
     X, y, X_new = regression_data
-    boosted = GradientBoostingRegressor(n_estimators=1, learning_rate=1.0, max_depth=3)
-    tree = DecisionTreeRegressor(max_depth=3)
-    boosted.fit(X, y)
-    tree.fit(X, y)
+    boosted = fit_shared(
+        GradientBoostingRegressor, X, y, n_estimators=1, learning_rate=1.0, max_depth=3
+    )
+    tree = fit_shared(DecisionTreeRegressor, X, y, max_depth=3)
 
     np.testing.assert_array_equal(boosted.features_[0, 0], tree.features_)
     np.testing.assert_array_equal(boosted.thresholds_[0, 0], tree.thresholds_)
@@ -220,14 +238,21 @@ def test_one_stage_with_learning_rate_one_is_a_decision_tree(regression_data):
 
 
 def test_binned_search_with_one_bin_per_value_matches_exact_search(
-    classification_data,
+    classification_data, fit_shared
 ):
     """With at least as many bins as rows, the binned model is the exact model."""
     X, y = classification_data
-    exact = GradientBoostingClassifier(n_estimators=5, max_depth=MAX_DEPTH).fit(X, y)
-    binned = GradientBoostingClassifier(
-        n_estimators=5, max_depth=MAX_DEPTH, max_bins=len(X)
-    ).fit(X, y)
+    exact = fit_shared(
+        GradientBoostingClassifier, X, y, n_estimators=5, max_depth=MAX_DEPTH
+    )
+    binned = fit_shared(
+        GradientBoostingClassifier,
+        X,
+        y,
+        n_estimators=5,
+        max_depth=MAX_DEPTH,
+        max_bins=len(X),
+    )
 
     np.testing.assert_array_equal(binned.features_, exact.features_)
     np.testing.assert_array_equal(binned.thresholds_, exact.thresholds_)
@@ -235,15 +260,20 @@ def test_binned_search_with_one_bin_per_value_matches_exact_search(
 
 
 def test_refit_with_another_number_of_classes_recompiles(classification_data):
-    """A classifier fitted to two classes and then to three classes switches its loss and its graphs."""
+    """A classifier fitted to two classes and then to three classes switches its loss and its graphs.
+
+    The test needs its own estimator, because it checks that one estimator switches its graphs. It uses MAX_DEPTH,
+    as the other classifier tests do, because the process can then reuse the code that they compiled.
+    """
     X, y = classification_data
-    model = GradientBoostingClassifier(n_estimators=3, max_depth=2)
+    n_nodes = 2**MAX_DEPTH - 1
+    model = GradientBoostingClassifier(n_estimators=3, max_depth=MAX_DEPTH)
     model.fit(X, y == 0)
     assert model.loss_ == "binomial"
-    assert model.features_.shape == (3, 1, 3)
+    assert model.features_.shape == (3, 1, n_nodes)
     model.fit(X, y)
     assert model.loss_ == "multinomial"
-    assert model.features_.shape == (3, 3, 3)
+    assert model.features_.shape == (3, 3, n_nodes)
     assert model.predict_proba(X).shape == (len(X), 3)
 
 
