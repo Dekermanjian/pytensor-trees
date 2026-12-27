@@ -10,6 +10,7 @@ import pytensor
 import pytensor.tensor as pt
 
 from .._targets import encode_targets
+from .._validation import check_features, check_new_features, check_targets
 from ._binning import bin_features, compute_bin_edges
 from ._builder import build_binned_fit_graph, build_fit_graph, build_predict_graph
 
@@ -98,8 +99,31 @@ class BaseDecisionTree:
         self._compiled_setup = (self.max_depth, self.max_bins is not None)
 
     def fit(self, X, y):
-        """Fit the tree to X of shape (n, F) and y of shape (n,), and return self."""
-        X = np.asarray(X, dtype=pytensor.config.floatX)
+        """Fit the tree, and return self.
+
+        Parameters
+        ----------
+        X : array-like of shape (n, F)
+            The training features. They must be finite numbers.
+        y : array-like of shape (n,)
+            The training targets. They are finite numbers for regression, and
+            sortable labels for classification.
+
+        Returns
+        -------
+        self : object
+            The fitted estimator.
+
+        Raises
+        ------
+        TypeError
+            If X or y is a sparse matrix.
+        ValueError
+            If X or y is invalid, as described in check_features and
+            check_targets.
+        """
+        X = check_features(X)
+        y = check_targets(y, len(X), self.task)
         Y, classes = encode_targets(y, self.task)
         if classes is not None:
             self.classes_ = classes
@@ -120,8 +144,28 @@ class BaseDecisionTree:
         return self
 
     def _predict_values(self, X):
-        """Return the value of the leaf that each row of X reaches, with shape (n, T)."""
-        X = np.asarray(X, dtype=pytensor.config.floatX)
+        """Return the value of the leaf that each row reaches.
+
+        Parameters
+        ----------
+        X : array-like of shape (n, F)
+            The rows to predict. They must be finite numbers.
+
+        Returns
+        -------
+        values : float array of shape (n, T)
+            The value of every row, with one column per target.
+
+        Raises
+        ------
+        RuntimeError
+            If the estimator is not fitted.
+        TypeError
+            If X is a sparse matrix.
+        ValueError
+            If X is invalid or does not have the features that fit saw.
+        """
+        X = check_new_features(self, X)
         values = self._predict_function(
             X, self.features_, self.thresholds_, self.leaf_values_
         )
@@ -154,5 +198,6 @@ class DecisionTreeClassifier(BaseDecisionTree):
 
     def predict(self, X):
         """Return the most likely class label for each row of X, with shape (n,)."""
-        labels = self.classes_[np.argmax(self._predict_values(X), axis=1)]
+        values = self._predict_values(X)
+        labels = self.classes_[np.argmax(values, axis=1)]
         return labels

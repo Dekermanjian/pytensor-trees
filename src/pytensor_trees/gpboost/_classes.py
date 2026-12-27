@@ -11,6 +11,12 @@ import numpy as np
 import pytensor
 import pytensor.tensor as pt
 
+from .._validation import (
+    check_features,
+    check_groups,
+    check_new_features,
+    check_targets,
+)
 from ..forest._sampling import draw_feature_ranks
 from ..hist._binning import compute_bin_thresholds
 from ..hist._classes import BaseHistGradientBoosting
@@ -251,26 +257,31 @@ class GPBoostRegressor(BaseHistGradientBoosting):
 
         Parameters
         ----------
-        X : array of shape (n, F)
-            The training features. They must not contain missing values.
-        y : array of shape (n,)
-            The training targets.
-        groups : array of shape (n,)
+        X : array-like of shape (n, F)
+            The training features. They must be finite numbers.
+        y : array-like of shape (n,)
+            The training targets. They must be finite numbers.
+        groups : array-like of shape (n,)
             The group label of each row. The labels may be numbers or
-            strings, and they must be sortable.
+            strings. They must be sortable, and none may be missing.
 
         Returns
         -------
         self : GPBoostRegressor
             The fitted estimator.
+
+        Raises
+        ------
+        TypeError
+            If X, y, or groups is a sparse matrix.
+        ValueError
+            If X, y, or groups is invalid, as described in check_features,
+            check_targets, and check_groups, or if a constraint does not fit
+            the data.
         """
-        X = np.asarray(X, dtype=pytensor.config.floatX)
-        if X.ndim != 2:
-            raise ValueError("X must have two axes, one row per sample.")
-        if np.isnan(X).any():
-            raise ValueError(
-                "X contains missing values, which this estimator does not support."
-            )
+        X = check_features(X)
+        y = check_targets(y, len(X), self.task)
+        groups = check_groups(groups, len(X))
         n_features = X.shape[1]
         n_leaves, _ = self._tree_size()
         rng = np.random.default_rng(self.random_state)
@@ -311,12 +322,6 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         X = np.asarray(X, dtype=pytensor.config.floatX)
         y = np.asarray(y, dtype=pytensor.config.floatX)
         groups = np.asarray(groups)
-        if y.ndim != 1 or groups.ndim != 1:
-            raise ValueError("y and groups must each have one axis.")
-        if not len(X) == len(y) == len(groups):
-            raise ValueError("X, y, and groups must have the same number of rows.")
-        if not np.isfinite(y).all():
-            raise ValueError("y must hold finite numbers.")
         n_features = X.shape[1]
         self.groups_, codes = np.unique(groups, return_inverse=True)
         self.n_features_per_split_ = features_per_split(self.max_features, n_features)
@@ -379,10 +384,15 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             The position of each label in groups_, or 0 for a new label.
         known : bool array of shape (n,)
             True for labels that fit saw.
+
+        Raises
+        ------
+        TypeError
+            If groups is a sparse matrix.
+        ValueError
+            If groups is invalid, as described in check_groups.
         """
-        groups = np.asarray(groups)
-        if groups.shape != (n_rows,):
-            raise ValueError("groups must have one label for each row of X.")
+        groups = check_groups(groups, n_rows, self.groups_)
         index = np.searchsorted(self.groups_, groups)
         index = np.minimum(index, len(self.groups_) - 1)
         known = self.groups_[index] == groups
@@ -400,8 +410,17 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         -------
         fixed : float array of shape (n,)
             The starting value plus the sum of the predictions of every tree.
+
+        Raises
+        ------
+        RuntimeError
+            If the estimator is not fitted.
+        TypeError
+            If X is a sparse matrix.
+        ValueError
+            If X is invalid or does not have the features that fit saw.
         """
-        X = np.asarray(X, dtype=pytensor.config.floatX)
+        X = check_new_features(self, X)
         # Every row reaches its leaf after as many steps as the deepest tree has levels.
         n_steps = max(1, int(self.depths_.max()))
         return self._predict_function(
@@ -425,9 +444,10 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         ----------
         X : array of shape (n, F)
             The rows to predict.
-        groups : array of shape (n,) or None, default None
+        groups : array-like of shape (n,) or None, default None
             The group label of each row. None treats every row as part of a
-            new group.
+            new group. No label may be missing, and the labels must be numbers
+            if fit saw numbers, and strings if fit saw strings.
         return_std : bool, default False
             Whether to also return the standard deviation of a new
             observation of each row. It combines the noise variance with the
@@ -442,6 +462,15 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         std : float array of shape (n,)
             The standard deviation of a new observation of each row. It is
             returned only when return_std is True.
+
+        Raises
+        ------
+        RuntimeError
+            If the estimator is not fitted.
+        TypeError
+            If X or groups is a sparse matrix.
+        ValueError
+            If X or groups is invalid.
         """
         fixed = self.predict_fixed(X)
         if groups is None:

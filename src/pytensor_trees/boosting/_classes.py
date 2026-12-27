@@ -10,6 +10,7 @@ import numpy as np
 import pytensor
 import pytensor.tensor as pt
 
+from .._validation import check_features, check_new_features, check_targets
 from ..forest._sampling import draw_feature_ranks, resolve_max_features
 from ..tree._binning import bin_features, compute_bin_edges
 from ._builder import build_boosting_fit_graph, build_boosting_predict_graph
@@ -181,8 +182,31 @@ class BaseGradientBoosting:
         self._compiled_setup = (self.max_depth, self.max_bins is not None, loss)
 
     def fit(self, X, y):
-        """Draw the random numbers, fit every stage to X of shape (n, F) and y of shape (n,), and return self."""
-        X = np.asarray(X, dtype=pytensor.config.floatX)
+        """Draw the random numbers, fit every stage, and return self.
+
+        Parameters
+        ----------
+        X : array-like of shape (n, F)
+            The training features. They must be finite numbers.
+        y : array-like of shape (n,)
+            The training targets. They are finite numbers for regression, and
+            sortable labels for classification.
+
+        Returns
+        -------
+        self : object
+            The fitted estimator.
+
+        Raises
+        ------
+        TypeError
+            If X or y is a sparse matrix.
+        ValueError
+            If X or y is invalid, as described in check_features and
+            check_targets.
+        """
+        X = check_features(X)
+        y = check_targets(y, len(X), self.task)
         n_rows, n_features = X.shape
         # The number of trees per stage depends on the number of classes, which the target matrix reveals.
         n_trees = encode_boosting_targets(y, self.task)[0].shape[1]
@@ -241,8 +265,31 @@ class BaseGradientBoosting:
         return self
 
     def _predict_raw_and_values(self, X):
-        """Return the raw predictions of X, with shape (n, K), and the output of raw_to_values for them."""
-        X = np.asarray(X, dtype=pytensor.config.floatX)
+        """Return the raw predictions of X and the output of raw_to_values for them.
+
+        Parameters
+        ----------
+        X : array-like of shape (n, F)
+            The rows to predict. They must be finite numbers.
+
+        Returns
+        -------
+        raw : float array of shape (n, K)
+            The raw predictions.
+        values : float array
+            The predictions for regression, or the class probabilities for
+            classification.
+
+        Raises
+        ------
+        RuntimeError
+            If the estimator is not fitted.
+        TypeError
+            If X is a sparse matrix.
+        ValueError
+            If X is invalid or does not have the features that fit saw.
+        """
+        X = check_new_features(self, X)
         raw, values = self._predict_function(
             X,
             self.init_,
