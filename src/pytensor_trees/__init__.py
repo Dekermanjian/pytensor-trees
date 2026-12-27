@@ -5,11 +5,13 @@ subpackage forest holds random forests, which reuse the graph-building code in t
 gradient-boosted trees, which reuse the weighted trees of forest. The subpackage xgb holds XGBoost-style boosted
 trees, which reuse the split statistics of tree and the losses and the prediction graph of boosting. The subpackage
 hist holds histogram gradient boosting with leaf-wise trees, like scikit-learn's, which reuses the histograms of tree
-and the losses of boosting. Future families are meant to get subpackages of their own in the same way.
+and the losses of boosting. The subpackage gpboost holds models in the style of GPBoost (Gaussian process
+boosting), which add a random effect for each group to the trees of hist. Future families are meant to get subpackages of their own in the same way.
 """
 
 from .boosting import GradientBoostingClassifier, GradientBoostingRegressor
 from .forest import RandomForestClassifier, RandomForestRegressor
+from .gpboost import GPBoostRegressor
 from .hist import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from .tree import DecisionTreeClassifier, DecisionTreeRegressor
 from .xgb import XGBClassifier, XGBRegressor
@@ -17,6 +19,7 @@ from .xgb import XGBClassifier, XGBRegressor
 __all__ = [
     "DecisionTreeClassifier",
     "DecisionTreeRegressor",
+    "GPBoostRegressor",
     "GradientBoostingClassifier",
     "GradientBoostingRegressor",
     "HistGradientBoostingClassifier",

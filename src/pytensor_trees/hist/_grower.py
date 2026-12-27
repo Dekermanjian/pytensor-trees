@@ -409,6 +409,7 @@ def build_hist_tree_graph(
     max_depth,
     monotonic_cst=None,
     interaction_groups=None,
+    return_bounds=False,
 ):
     """Build the symbolic graph that grows one tree leaf by leaf, fitted to one column of the gradient.
 
@@ -453,6 +454,11 @@ def build_hist_tree_graph(
         True where interaction group g holds feature f, from
         interaction_matrix. A feature in no group is never split on. None
         means one group that holds every feature, which is no constraint.
+    return_bounds : bool, default False
+        Whether the graph also returns the bounds that the monotonic
+        constraints put on each slot. Reading them after the growth loop
+        makes scan keep a history of the bounds and copy it at every step,
+        so the histogram gradient boosting estimators leave this off.
 
     Returns
     -------
@@ -463,7 +469,13 @@ def build_hist_tree_graph(
         +inf for the other slots. "values" holds the value of every node after
         the learning rate multiplies it. "leaf" holds each row's leaf, and
         "update" holds the value of that leaf, both with shape (n,). "root"
-        holds the output of evaluate_nodes for the root.
+        holds the output of evaluate_nodes for the root. With return_bounds,
+        "bounds" has shape (N, 2) and holds the lower and upper bound of each
+        slot's value, before the learning rate multiplies it. Any value
+        inside its leaf's bounds keeps every monotonic constraint, because
+        each split on a constrained feature puts the midpoint of its two
+        children's values between the bounds of the two sides. The entries
+        of unused slots are not defined.
     """
     X_binned = pt.as_tensor_variable(X_binned)
     gradient = pt.as_tensor_variable(gradient)
@@ -591,4 +603,7 @@ def build_hist_tree_graph(
         "update": values[node],
         "root": root,
     }
+    if return_bounds:
+        # The bounds are state 14 of the growth loop, after the histograms.
+        graph["bounds"] = history[14][-1]
     return graph
