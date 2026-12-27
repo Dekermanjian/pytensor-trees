@@ -10,6 +10,7 @@ import numpy as np
 import pytensor
 import pytensor.tensor as pt
 
+from .._validation import check_features, check_new_features, check_targets
 from ..boosting._losses import encode_boosting_targets
 from ..forest._sampling import draw_feature_ranks
 from ..tree._binning import bin_features
@@ -287,22 +288,27 @@ class BaseHistGradientBoosting:
 
         Parameters
         ----------
-        X : array of shape (n, F)
-            The training features. They must not contain missing values.
-        y : array of shape (n,)
-            The training targets. They are numbers for regression, and labels
-            of any type for classification.
+        X : array-like of shape (n, F)
+            The training features. They must be finite numbers.
+        y : array-like of shape (n,)
+            The training targets. They are finite numbers for regression, and
+            sortable labels for classification.
 
         Returns
         -------
         self : BaseHistGradientBoosting
             The fitted estimator.
+
+        Raises
+        ------
+        TypeError
+            If X or y is a sparse matrix.
+        ValueError
+            If X or y is invalid, as described in check_features and
+            check_targets, or if a constraint does not fit the data.
         """
-        X = np.asarray(X, dtype=pytensor.config.floatX)
-        if np.isnan(X).any():
-            raise ValueError(
-                "X contains missing values, which this estimator does not support."
-            )
+        X = check_features(X)
+        y = check_targets(y, len(X), self.task)
         n_features = X.shape[1]
         # The number of trees per iteration depends on the number of classes, which the target matrix reveals.
         n_trees = encode_boosting_targets(y, self.task)[0].shape[1]
@@ -408,8 +414,17 @@ class BaseHistGradientBoosting:
         values : float array
             The predictions for regression, with shape (n, 1), or the class
             probabilities for classification, with shape (n, n_classes).
+
+        Raises
+        ------
+        RuntimeError
+            If the estimator is not fitted.
+        TypeError
+            If X is a sparse matrix.
+        ValueError
+            If X is invalid or does not have the features that fit saw.
         """
-        X = np.asarray(X, dtype=pytensor.config.floatX)
+        X = check_new_features(self, X)
         # Every row reaches its leaf after as many steps as the deepest tree has levels.
         n_steps = max(1, int(self.depths_.max()))
         raw, values = self._predict_function(

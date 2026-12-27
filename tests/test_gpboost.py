@@ -384,6 +384,9 @@ def test_fit_replays_the_algorithm(grouped_data, model, random_effects_function)
     scoring step from the previous ones for the current residuals, and the leaf values must be the learning rate
     times the generalized least squares values. Without constraints, the bounds are infinite, so nothing is clipped.
     The recorded loss, the group effects, and the predictions must then follow.
+
+    Every check starts from the variances that the model recorded, so a rounding difference in one iteration does
+    not carry over to the next.
     """
     X, y, groups, _ = grouped_data["train"]
     n_groups = 30
@@ -409,15 +412,20 @@ def test_fit_replays_the_algorithm(grouped_data, model, random_effects_function)
         )[4]
 
     # Before the first tree, the variances get INITIAL_VARIANCE_STEPS steps from half the variance of y each, and the
-    # first iteration then takes its own step.
-    log_variances = scoring_steps(
+    # first iteration then takes its own step. These steps run until rounding hides any further drop in the loss. The
+    # loss is flat at its minimum, so an error of about 1e-8 in the variances changes it by less than its rounding
+    # error. The point where the steps stop therefore depends on the processor, and the tolerance must allow for that.
+    start = scoring_steps(
         np.log([y.var() / 2] * 2), y - raw, re.INITIAL_VARIANCE_STEPS + 1
     )
+    np.testing.assert_allclose(model.variances_[0], np.exp(start), rtol=1e-6)
     for s in range(MAX_ITER):
         if s > 0:
-            log_variances = scoring_steps(log_variances, y - raw, 1)
-        noise, group = np.exp(log_variances)
-        np.testing.assert_allclose(model.variances_[s], [noise, group], rtol=1e-9)
+            log_variances = scoring_steps(np.log(model.variances_[s - 1]), y - raw, 1)
+            np.testing.assert_allclose(
+                model.variances_[s], np.exp(log_variances), rtol=1e-9
+            )
+        noise, group = model.variances_[s]
         leaf = leaf_slots(model, s, X)
         n_slots = model.features_.shape[1]
         expected = dense_leaf_values(

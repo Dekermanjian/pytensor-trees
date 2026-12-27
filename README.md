@@ -70,7 +70,7 @@ Rows from a group that the model has not seen are predicted from the features al
 
 ## Current limits
 
-- Missing values and categorical features are not supported.
+- Missing values, infinite values, and categorical features are not supported. `fit` and the prediction methods raise an error when the data contains missing or infinite values, or text where numbers are needed.
 - The boosting models do not stop early, so they always fit the number of trees that you ask for.
 - `GPBoostRegressor` supports one grouping variable and targets with normally distributed noise.
 
@@ -88,7 +88,7 @@ The finished steps come first, and the open steps follow in the order in which t
 - [x] **Extreme gradient boosting** works in the style of XGBoost.
 - [x] **Histogram gradient boosting** works, including monotonic and interaction constraints.
 - [x] **Boosting with group effects** works for one grouping variable.
-- [ ] **Input checks** will give clear errors for invalid data in every estimator.
+- [x] **Input checks** give clear errors for invalid data in every estimator.
 - [ ] **Early stopping** will end training when the score on held-out rows stops improving, in every boosting estimator.
 - [ ] **Categorical features** will be supported without encoding them as ordered numbers.
 - [ ] **Missing feature values** will be handled by the trees.
