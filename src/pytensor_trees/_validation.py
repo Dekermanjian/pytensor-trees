@@ -13,7 +13,7 @@ import numpy as np
 import pytensor
 
 
-def check_features(X, n_features=None):
+def check_features(X, n_features=None, name="X"):
     """Check a feature matrix, and return it as an array of floats.
 
     Parameters
@@ -24,6 +24,8 @@ def check_features(X, n_features=None):
         The number of features that fit saw. None means that X holds the
         training features. X must then have at least one row, while a matrix
         of new rows to predict may be empty.
+    name : str, default "X"
+        The name of the matrix for the error messages.
 
     Returns
     -------
@@ -38,25 +40,25 @@ def check_features(X, n_features=None):
         If X does not have two axes, holds anything other than finite
         numbers, or has the wrong number of rows or features.
     """
-    X = _as_array(X, "X")
+    X = _as_array(X, name)
     if X.ndim != 2:
         raise ValueError(
-            f"X must have two axes, one row per sample and one column per feature, but it has {X.ndim}. Use "
-            "X.reshape(-1, 1) for a single feature, or X.reshape(1, -1) for a single sample."
+            f"{name} must have two axes, one row per sample and one column per feature, but it has {X.ndim}. Use "
+            f"{name}.reshape(-1, 1) for a single feature, or {name}.reshape(1, -1) for a single sample."
         )
     if n_features is None:
         if 0 in X.shape:
             raise ValueError(
-                f"X must have at least one row and one feature, but its shape is {X.shape}."
+                f"{name} must have at least one row and one feature, but its shape is {X.shape}."
             )
     elif X.shape[1] != n_features:
         raise ValueError(
-            f"X has {X.shape[1]} features, but the estimator was fitted with {n_features} features."
+            f"{name} has {X.shape[1]} features, but the estimator was fitted with {n_features} features."
         )
-    return _as_finite_floats(X, "X")
+    return _as_finite_floats(X, name)
 
 
-def check_targets(y, n_rows, task):
+def check_targets(y, n_rows, task, name="y"):
     """Check a target vector, and return it as an array.
 
     Parameters
@@ -68,6 +70,8 @@ def check_targets(y, n_rows, task):
         The number of rows of the training features, n.
     task : {"regression", "classification"}
         The kind of model that is being fitted.
+    name : str, default "y"
+        The name of the vector for the error messages.
 
     Returns
     -------
@@ -81,22 +85,22 @@ def check_targets(y, n_rows, task):
         a finite number, or if a class label is missing, is a fraction, or
         cannot be sorted together with the other labels.
     """
-    y = _as_array(y, "y")
-    _check_one_entry_per_row(y, "y", "value", n_rows)
+    y = _as_array(y, name)
+    _check_one_entry_per_row(y, name, "value", n_rows)
     if task == "regression":
-        return _as_finite_floats(y, "y")
-    _check_labels(y, "y")
+        return _as_finite_floats(y, name)
+    _check_labels(y, name)
     # Fractions almost always mean that a regression target was passed to a classifier, which would then make a
     # class of every distinct number.
     if y.dtype.kind == "f" and not (np.isfinite(y) & (y == np.floor(y))).all():
         raise ValueError(
-            "y holds numbers that are not whole, so it looks like a regression target. Use a regressor, or turn the "
+            f"{name} holds numbers that are not whole, so it looks like a regression target. Use a regressor, or turn the "
             "class labels into whole numbers or strings."
         )
     return y
 
 
-def check_groups(groups, n_rows, fitted_groups=None):
+def check_groups(groups, n_rows, fitted_groups=None, name="groups"):
     """Check a vector of group labels, and return it as an array.
 
     Parameters
@@ -108,6 +112,8 @@ def check_groups(groups, n_rows, fitted_groups=None):
     fitted_groups : array of shape (J,) or None, default None
         The labels that fit saw, for groups of new rows. None means that
         groups holds the training labels.
+    name : str, default "groups"
+        The name of the vector for the error messages.
 
     Returns
     -------
@@ -121,17 +127,69 @@ def check_groups(groups, n_rows, fitted_groups=None):
         cannot be sorted together with the others, or if the labels are
         strings while fit saw numbers, or the other way around.
     """
-    groups = _as_array(groups, "groups")
-    _check_one_entry_per_row(groups, "groups", "label", n_rows)
-    _check_labels(groups, "groups")
+    groups = _as_array(groups, name)
+    _check_one_entry_per_row(groups, name, "label", n_rows)
+    _check_labels(groups, name)
     if fitted_groups is not None and len(groups) > 0:
         # The number 1 and the string "1" are never equal, so every row would silently count as part of a new group.
         new, fitted = _label_family(groups), _label_family(fitted_groups)
         if new is not None and fitted is not None and new != fitted:
             raise ValueError(
-                f"groups holds {new}, but the group labels passed to fit were {fitted}."
+                f"{name} holds {new}, but the group labels passed to fit were {fitted}."
             )
     return groups
+
+
+def check_validation_data(X_val, y_val, X, y, task):
+    """Check the validation data that a user passes for early stopping.
+
+    Parameters
+    ----------
+    X_val : array-like of shape (v, F)
+        The features of the validation rows.
+    y_val : array-like of shape (v,)
+        The targets of the validation rows.
+    X : array of shape (n, F)
+        The checked training features.
+    y : array of shape (n,)
+        The checked training targets.
+    task : {"regression", "classification"}
+        The kind of model that is being fitted.
+
+    Returns
+    -------
+    X_val : array of shape (v, F) with dtype floatX
+        The checked features.
+    y_val : array of shape (v,)
+        The checked targets.
+
+    Raises
+    ------
+    TypeError
+        If X_val or y_val is a sparse matrix.
+    ValueError
+        If only one of the two inputs is given, if one of them is invalid, as
+        described in check_features and check_targets, if X_val does not have
+        the features of X, or if y_val holds a label that y does not have.
+    """
+    if X_val is None or y_val is None:
+        raise ValueError(
+            "X_val and y_val must be passed together, but one of them is missing."
+        )
+    X_val = check_features(X_val, name="X_val")
+    if X_val.shape[1] != X.shape[1]:
+        raise ValueError(
+            f"X_val has {X_val.shape[1]} features, but the training data has {X.shape[1]} features."
+        )
+    y_val = check_targets(y_val, len(X_val), task, name="y_val")
+    if task == "classification":
+        # Python's sets compare numbers and strings without an error, unlike NumPy's sorted arrays.
+        unknown = set(y_val.tolist()) - set(y.tolist())
+        if unknown:
+            raise ValueError(
+                f"y_val holds labels that the training targets do not have: {sorted(map(str, unknown))}."
+            )
+    return X_val, y_val
 
 
 def check_new_features(estimator, X):
@@ -270,9 +328,10 @@ def _check_one_entry_per_row(array, name, entry, n_rows):
             f"{name} must have one axis, but its shape is {array.shape}. A single column can be flattened with ravel()."
         )
     if len(array) != n_rows:
+        X_name = "X_val" if name.endswith("_val") else "X"
         raise ValueError(
-            f"{name} must have one {entry} for each row of X, so both must have the same number of rows, but X has "
-            f"{n_rows} and {name} has {len(array)}."
+            f"{name} must have one {entry} for each row of {X_name}, so both must have the same number of rows, but "
+            f"{X_name} has {n_rows} and {name} has {len(array)}."
         )
 
 

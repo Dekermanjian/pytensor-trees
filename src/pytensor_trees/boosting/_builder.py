@@ -17,13 +17,19 @@ The stages depend on each other through the raw predictions, so the fitting grap
 and carries the raw predictions from one step to the next. Inside each step, a second scan fits the K trees of the
 stage. The features are sorted only once for the whole model, because every tree sees the same feature matrix X.
 
+For early stopping, the fitting graph also takes validation rows, which no tree is fitted to. The loop then carries
+their raw predictions as well, measures their loss after every stage, and ends when the rule of the module
+_early_stopping says that the loss has stopped improving.
+
 In the shapes in the docstrings, S is the number of stages, K is the number of trees per stage, n is the number of
-rows, F is the number of features, and D is max_depth.
+rows, F is the number of features, D is max_depth, and v is the number of validation rows.
 """
 
 import pytensor
 import pytensor.tensor as pt
+from pytensor.scan.utils import until
 
+from .._early_stopping import better_than_a_recent_loss, start_of_losses
 from ..forest._builder import (
     build_binned_random_tree_graph,
     build_random_tree_graph,
@@ -294,6 +300,10 @@ def build_boosting_fit_graph(
     max_depth,
     X_binned=None,
     bin_edges=None,
+    X_val=None,
+    Y_val=None,
+    n_iter_no_change=None,
+    tol=None,
 ):
     """Build the symbolic graph that fits every stage of a gradient-boosted model.
 
@@ -320,6 +330,18 @@ def build_boosting_fit_graph(
         given, every tree uses the binned split search.
     bin_edges : float tensor of shape (M, F), optional
         The bin edges, from compute_bin_edges.
+    X_val : float tensor of shape (v, F), optional
+        The validation rows. When it is given, the graph also measures the
+        loss of these rows after every stage, and the loop ends as soon as
+        better_than_a_recent_loss says so. Y_val, n_iter_no_change, and
+        tol must then be given as well.
+    Y_val : float tensor of shape (v, K), optional
+        The target matrix of the validation rows, from
+        encode_validation_targets.
+    n_iter_no_change : int or int scalar tensor, optional
+        The patience P of the stopping rule.
+    tol : float or float scalar tensor, optional
+        The tolerance of the stopping rule.
 
     Returns
     -------
@@ -331,7 +353,9 @@ def build_boosting_fit_graph(
         describes tree k of stage s in the heap layout. "train_loss" holds the
         loss after every stage, with shape (S,). "raw" holds the raw
         predictions of the training rows after the last stage, with shape
-        (n, K).
+        (n, K). With validation rows, "validation_loss" holds their loss
+        after every stage, with shape (S,), and S is the number of stages
+        that ran before the loop ended.
     """
     X = pt.as_tensor_variable(X)
     Y = pt.as_tensor_variable(Y)
@@ -380,6 +404,121 @@ def build_boosting_fit_graph(
             stage["leaf_values"],
             stage["loss"],
         )
+
+    def fit_and_validate_one_stage(
+        weight, stage_rank, raw, raw_val, losses, X_val, Y_val, tol, *inputs
+    ):
+        """Fit one stage, measure the loss of the validation rows, and decide whether the loop ends.
+
+        pytensor.scan calls this function once, with symbolic stand-ins for the
+        values of one stage. It passes one row of each sequence first, then the
+        state after the previous stage, and then the values that stay the same.
+
+        Parameters
+        ----------
+        weight : float tensor of shape (n,)
+            The subsample weights of this stage.
+        stage_rank : int tensor of shape (K, 2**max_depth - 1, F)
+            The drawing orders of the features for every tree of this stage.
+        raw : float tensor of shape (n, K)
+            The raw predictions of the training rows before this stage.
+        raw_val : float tensor of shape (v, K)
+            The raw predictions of the validation rows before this stage.
+        losses : float tensor of shape (P,)
+            The state of the stopping rule, from start_of_losses or from the
+            previous stage.
+        X_val : float tensor of shape (v, F)
+            The validation rows.
+        Y_val : float tensor of shape (v, K)
+            The target matrix of the validation rows.
+        tol : float scalar tensor
+            The tolerance of the stopping rule.
+        *inputs : tensors
+            The remaining arguments of fit_one_stage, in its order: X, Y,
+            max_features, learning_rate, and the split inputs.
+
+        Returns
+        -------
+        outputs : tuple of tensors
+            The first three entries are raw, raw_val, and losses after this
+            stage, which scan passes to the next stage. The other entries are
+            the features, the thresholds, and the leaf values of the stage's
+            trees, the training loss, and the validation loss.
+        condition : pytensor.scan.utils.until
+            The condition that ends the loop after this stage when the stopping
+            rule says so.
+        """
+        raw, features, thresholds, leaf_values, train_loss = fit_one_stage(
+            weight, stage_rank, raw, *inputs
+        )
+        # The prediction graph with a single stage and a start of 0 gives this stage's change of the raw predictions.
+        update_val, _ = build_boosting_predict_graph(
+            X_val,
+            pt.zeros((Y_val.shape[1],), dtype=pytensor.config.floatX),
+            features[None],
+            thresholds[None],
+            leaf_values[None],
+            inputs[3],  # The learning rate.
+            loss,
+            max_depth,
+        )
+        raw_val = raw_val + update_val
+        # Every validation row counts, so every weight is 1.
+        validation_loss = stage_loss(Y_val, raw_val, pt.ones_like(raw_val[:, 0]), loss)
+        losses, stop = better_than_a_recent_loss(losses, validation_loss, tol)
+        outputs = (
+            raw,
+            raw_val,
+            losses,
+            features,
+            thresholds,
+            leaf_values,
+            train_loss,
+            validation_loss,
+        )
+        return outputs, until(stop)
+
+    if X_val is not None:
+        X_val = pt.as_tensor_variable(X_val)
+        Y_val = pt.as_tensor_variable(Y_val)
+        raw_val = (
+            pt.zeros((X_val.shape[0], Y_val.shape[1]), dtype=pytensor.config.floatX)
+            + init[None, :]
+        )
+        (
+            raw_by_stage,
+            _,
+            _,
+            features,
+            thresholds,
+            leaf_values,
+            train_loss,
+            validation_loss,
+        ) = pytensor.scan(
+            fit_and_validate_one_stage,
+            sequences=[weights, ranks],
+            outputs_info=[raw, raw_val, start_of_losses(n_iter_no_change)] + [None] * 5,
+            non_sequences=[
+                X_val,
+                Y_val,
+                pt.as_tensor_variable(tol),
+                X,
+                Y,
+                max_features,
+                learning_rate,
+                *split_inputs,
+            ],
+            return_updates=False,
+        )
+        return {
+            "init": init,
+            "features": features,
+            "thresholds": thresholds,
+            "leaf_values": leaf_values,
+            "train_loss": train_loss,
+            "validation_loss": validation_loss,
+            "raw": raw_by_stage[-1],
+        }
 
     # outputs_info gives the first output its starting value, so scan feeds each step's raw predictions into the
     # next step. The other outputs are not fed back, which None marks.

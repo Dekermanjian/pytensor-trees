@@ -1,21 +1,23 @@
 """A GPBoost-style regressor with grouped random effects, with an interface like scikit-learn's.
 
 The estimator builds its fitting and prediction graphs once, compiles them with pytensor.function, and reuses the
-compiled functions for every later call to fit and predict. Every setting is an input of the compiled functions, so
-changing a setting never requires compiling again. As in the subpackage hist, the bins and the random feature ranks
-for max_features are computed in NumPy by fit and passed to the compiled fitting function as inputs. The group labels
-are coded as integers in NumPy as well.
+compiled functions for every later call to fit and predict. Apart from the use of early stopping, every setting is an
+input of the compiled functions, so changing it never requires compiling again. As in the subpackage hist, the bins and
+the random feature ranks for max_features are computed in NumPy by fit and passed to the compiled fitting function as
+inputs. The group labels are coded as integers in NumPy as well.
 """
 
 import numpy as np
 import pytensor
 import pytensor.tensor as pt
 
+from .._early_stopping import split_validation_rows
 from .._validation import (
     check_features,
     check_groups,
     check_new_features,
     check_targets,
+    check_validation_data,
 )
 from ..forest._sampling import draw_feature_ranks
 from ..hist._binning import compute_bin_thresholds
@@ -44,11 +46,11 @@ class GPBoostRegressor(BaseHistGradientBoosting):
     does not offer them.
 
     Unlike GPBoost, the leaf values are clipped to the bounds of the
-    monotonic constraints, so monotonic_cst holds for F. The estimator does
-    not stop early, so max_iter and learning_rate set how far the trees fit
-    the data. As the trees start to overfit, the noise variance shrinks below
-    its true value, so the number of iterations should be chosen on held-out
-    rows.
+    monotonic constraints, so monotonic_cst holds for F. As the trees start to
+    overfit, the noise variance shrinks below its true value, so the number of
+    iterations should be chosen on held-out rows. The setting early_stopping
+    does this during the fit. Without it, max_iter and learning_rate set how
+    far the trees fit the data.
 
     Parameters
     ----------
@@ -87,9 +89,40 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         values fitted before the first tree. It must be at least 0.
     random_state : int, numpy.random.Generator, or None, default None
         The seed of the random numbers, as in HistGradientBoostingRegressor.
+    early_stopping : bool or "auto", default False
+        Whether the training ends when the predictions for validation rows
+        stop improving. No tree is fitted to these rows, and the group
+        effects are not estimated from them either. After each iteration, fit
+        predicts the validation rows as predict would, with the estimated
+        effect of every known group, and computes the mean squared error. The
+        trees after the best iteration are dropped, as GPBoost leaves them out
+        of its predictions, and the variances and the group effects are those
+        of the best iteration. "auto" works as in
+        HistGradientBoostingRegressor.
+    validation_fraction : float, default 0.1
+        The share of the training rows that early stopping holds out for
+        validation when fit receives no validation rows. The rows are chosen
+        at random, so most of them belong to groups that the model also sees
+        in training. A group whose rows are all held out counts as a new
+        group. To choose the number of iterations for new groups, pass
+        rows of held-out groups to fit instead. It must be greater than 0 and
+        less than 1.
+    n_iter_no_change : int, default 10
+        The patience P of early stopping. The training ends when P iterations
+        in a row have not lowered the best validation error so far. It must be
+        at least 1.
+    tol : float, default 1e-7
+        The amount by which a validation error must be lower than the best
+        one to replace it. It must be at least 0.
 
     Attributes
     ----------
+    n_iter_ : int
+        The number of iterations whose trees the model keeps. It is max_iter,
+        or best_iteration_ + 1 with early stopping.
+    best_iteration_ : int or None
+        The iteration with the best validation error, counted from 0, or None
+        without early stopping.
     init_ : float
         The starting value of F, which is the mean of the training targets.
     groups_ : array of shape (J,)
@@ -106,33 +139,38 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         The estimated noise variance a after the last iteration.
     group_variance_ : float
         The estimated group variance c after the last iteration.
-    variances_ : float array of shape (max_iter, 2)
+    variances_ : float array of shape (n_iter_, 2)
         The noise variance and the group variance that each iteration used.
     bin_thresholds_ : float array of shape (max_bins, F)
         The bin thresholds from compute_bin_thresholds.
-    features_ : int array of shape (max_iter, N)
+    features_ : int array of shape (n_iter_, N)
         Row s holds the split feature of every slot of the tree of iteration
         s, or -1 for a leaf or an unused slot. N is 2 * n_leaves_ - 1.
-    bins_ : int array of shape (max_iter, N)
+    bins_ : int array of shape (n_iter_, N)
         The split bin of every slot, or -1.
-    thresholds_ : float array of shape (max_iter, N)
+    thresholds_ : float array of shape (n_iter_, N)
         The threshold of every split, or +inf.
-    left_children_ : int array of shape (max_iter, N)
+    left_children_ : int array of shape (n_iter_, N)
         The slot of every node's left child, or -1. The right child is in the
         next slot.
-    values_ : float array of shape (max_iter, N)
+    values_ : float array of shape (n_iter_, N)
         The value of every node, after the learning rate multiplies it. The
         leaves hold the clipped generalized least squares values, which are
         the only values that enter the predictions.
-    gains_ : float array of shape (max_iter, N)
+    gains_ : float array of shape (n_iter_, N)
         The gain of every split, or 0.
-    counts_ : float array of shape (max_iter, N)
+    counts_ : float array of shape (n_iter_, N)
         The number of training rows of every node, or 0 for an unused slot.
-    depths_ : int array of shape (max_iter, N)
+    depths_ : int array of shape (n_iter_, N)
         The depth of every node.
-    train_loss_ : float array of shape (max_iter,)
+    train_loss_ : float array of shape (R,)
         The negative log marginal likelihood per training row after each
-        iteration.
+        iteration. R is the number of iterations that ran, which includes the
+        iterations after the best one.
+    validation_loss_ : float array of shape (R,) or None
+        The mean squared error of the predictions for the validation rows
+        after each iteration that ran, or None without early stopping. It is
+        not on the scale of train_loss_.
     n_leaves_ : int
         The largest number of leaves of each tree, L.
     n_features_per_split_ : int
@@ -158,6 +196,10 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         interaction_cst=None,
         n_variance_steps=1,
         random_state=None,
+        early_stopping=False,
+        validation_fraction=0.1,
+        n_iter_no_change=10,
+        tol=1e-7,
     ):
         """Store the settings. Nothing is compiled until fit is called."""
         super().__init__(
@@ -172,17 +214,30 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             monotonic_cst=monotonic_cst,
             interaction_cst=interaction_cst,
             random_state=random_state,
+            early_stopping=early_stopping,
+            validation_fraction=validation_fraction,
+            n_iter_no_change=n_iter_no_change,
+            tol=tol,
         )
         if int(n_variance_steps) < 0:
             raise ValueError("n_variance_steps must be at least 0.")
         self.n_variance_steps = int(n_variance_steps)
 
-    def _compile(self):
+    def _compile(self, stops_early=False):
         """Build the fitting and prediction graphs and compile them.
 
         The compiled functions are stored as self._fit_function and
-        self._predict_function. Every setting is an input of the fitting
-        function, so the graphs never change.
+        self._predict_function. The settings are inputs of the fitting
+        function, so the graphs depend only on the use of early stopping. With
+        early stopping, the fitting function also takes the validation rows
+        and the settings of the stopping rule, and it also returns the
+        validation error of every iteration and the best iteration.
+
+        Parameters
+        ----------
+        stops_early : bool, default False
+            Whether the fitting graph stops early. A graph without early
+            stopping does no extra work.
         """
         X_binned = pt.lmatrix("X_binned")
         y = pt.vector("y")
@@ -216,26 +271,37 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             max_depth,
             n_variance_steps,
         ]
-        graph = build_gpboost_fit_graph(
-            *inputs, monotonic_cst=monotonic_cst, interaction_groups=interaction_groups
-        )
+        optional = {
+            "monotonic_cst": monotonic_cst,
+            "interaction_groups": interaction_groups,
+        }
+        if stops_early:
+            optional["X_val"] = pt.matrix("X_val")
+            optional["y_val"] = pt.vector("y_val")
+            optional["groups_val"] = pt.lvector("groups_val")
+            optional["known_val"] = pt.vector("known_val")
+            optional["n_iter_no_change"] = pt.lscalar("n_iter_no_change")
+            optional["tol"] = pt.scalar("tol")
+        graph = build_gpboost_fit_graph(*inputs, **optional)
+        outputs = [
+            graph["init"],
+            graph["features"],
+            graph["bins"],
+            graph["thresholds"],
+            graph["left_children"],
+            graph["values"],
+            graph["gains"],
+            graph["counts"],
+            graph["depths"],
+            graph["variances"],
+            graph["train_loss"],
+            graph["group_effects"],
+            graph["group_effect_variances"],
+        ]
+        if stops_early:
+            outputs += [graph["validation_loss"], graph["best_iteration"]]
         self._fit_function = pytensor.function(
-            inputs + [monotonic_cst, interaction_groups],
-            [
-                graph["init"],
-                graph["features"],
-                graph["bins"],
-                graph["thresholds"],
-                graph["left_children"],
-                graph["values"],
-                graph["gains"],
-                graph["counts"],
-                graph["depths"],
-                graph["variances"],
-                graph["train_loss"],
-                graph["group_effects"],
-                graph["group_effect_variances"],
-            ],
+            inputs + list(optional.values()), outputs
         )
 
         X_new = pt.matrix("X_new")
@@ -252,7 +318,10 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             [X_new, init, features, thresholds, left_children, values, n_steps], fixed
         )
 
-    def fit(self, X, y, groups):
+        # Only the use of early stopping changes the structure of the graphs, so fit recompiles only when it changes.
+        self._compiled_setup = stops_early
+
+    def fit(self, X, y, groups, X_val=None, y_val=None, groups_val=None):
         """Compute the bins, draw the random numbers, fit every iteration, and return self.
 
         Parameters
@@ -264,6 +333,17 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         groups : array-like of shape (n,)
             The group label of each row. The labels may be numbers or
             strings. They must be sortable, and none may be missing.
+        X_val : array-like of shape (v, F) or None, default None
+            The features of rows to validate on. They are allowed only when
+            early_stopping is True or "auto". The model is then fitted to
+            every row of X. Without them, early stopping holds out a random
+            share of X, which validation_fraction sets.
+        y_val : array-like of shape (v,) or None, default None
+            The targets of the validation rows.
+        groups_val : array-like of shape (v,) or None, default None
+            The group label of each validation row. A row whose group does not
+            occur in groups is predicted from its features alone, and so is
+            every row when groups_val is None.
 
         Returns
         -------
@@ -273,11 +353,12 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         Raises
         ------
         TypeError
-            If X, y, or groups is a sparse matrix.
+            If an input is a sparse matrix.
         ValueError
             If X, y, or groups is invalid, as described in check_features,
-            check_targets, and check_groups, or if a constraint does not fit
-            the data.
+            check_targets, and check_groups, if the validation rows are
+            invalid, are passed without early stopping, or cannot be split off
+            from X, or if a constraint does not fit the data.
         """
         X = check_features(X)
         y = check_targets(y, len(X), self.task)
@@ -285,6 +366,26 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         n_features = X.shape[1]
         n_leaves, _ = self._tree_size()
         rng = np.random.default_rng(self.random_state)
+        has_validation_data = any(v is not None for v in (X_val, y_val, groups_val))
+        validation = None
+        if has_validation_data:
+            if not self._stops_early(len(X), True):
+                raise ValueError(
+                    "X_val, y_val, and groups_val are used only for early stopping, which is off. Set early_stopping "
+                    "to turn it on."
+                )
+            X_val, y_val = check_validation_data(X_val, y_val, X, y, self.task)
+            if groups_val is not None:
+                groups_val = check_groups(
+                    groups_val, len(X_val), np.unique(groups), name="groups_val"
+                )
+            validation = (X_val, y_val, groups_val)
+        elif self._stops_early(len(X), False):
+            train, held_out = split_validation_rows(
+                rng, len(X), self.validation_fraction
+            )
+            validation = (X[held_out], y[held_out], groups[held_out])
+            X, y, groups = X[train], y[train], groups[train]
         bin_thresholds = compute_bin_thresholds(X, self.max_bins, rng)
         if self.max_features < 1.0:
             ranks = draw_feature_ranks(rng, self.max_iter, 2 * n_leaves - 1, n_features)
@@ -293,9 +394,9 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             ranks = np.broadcast_to(
                 np.arange(n_features), (self.max_iter, 2 * n_leaves - 1, n_features)
             )
-        return self._fit_with_draws(X, y, groups, bin_thresholds, ranks)
+        return self._fit_with_draws(X, y, groups, bin_thresholds, ranks, validation)
 
-    def _fit_with_draws(self, X, y, groups, bin_thresholds, ranks):
+    def _fit_with_draws(self, X, y, groups, bin_thresholds, ranks, validation=None):
         """Fit every iteration with the given bins and feature ranks, and return self.
 
         fit calls this method with bins and ranks that it computed itself.
@@ -313,11 +414,22 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             The bin thresholds, in the layout of compute_bin_thresholds.
         ranks : int array of shape (max_iter, N, F)
             The drawing orders of the features for every slot of every tree.
+        validation : tuple of (array, array, array or None) or None, default None
+            The features, the targets, and the group labels of the validation
+            rows. Early stopping is on when it is not None.
 
         Returns
         -------
         self : GPBoostRegressor
             The fitted estimator.
+
+        Raises
+        ------
+        TypeError
+            If monotonic_cst is a dict.
+        ValueError
+            If the monotonic or interaction constraints do not fit the
+            features.
         """
         X = np.asarray(X, dtype=pytensor.config.floatX)
         y = np.asarray(y, dtype=pytensor.config.floatX)
@@ -326,10 +438,11 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         self.groups_, codes = np.unique(groups, return_inverse=True)
         self.n_features_per_split_ = features_per_split(self.max_features, n_features)
         self.n_leaves_, depth_limit = self._tree_size()
-        if not hasattr(self, "_fit_function"):
-            self._compile()
+        stops_early = validation is not None
+        if getattr(self, "_compiled_setup", None) != stops_early:
+            self._compile(stops_early)
         self.bin_thresholds_ = np.asarray(bin_thresholds, dtype=pytensor.config.floatX)
-        outputs = self._fit_function(
+        inputs = [
             bin_features(X, self.bin_thresholds_),
             y,
             codes.astype("int64"),
@@ -345,9 +458,35 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             self.n_variance_steps,
             monotonic_vector(self.monotonic_cst, n_features),
             interaction_matrix(self.interaction_cst, n_features),
-        )
+        ]
+        if stops_early:
+            X_val, y_val, groups_val = validation
+            index, known = self._group_index(groups_val, len(X_val))
+            inputs += [
+                np.asarray(X_val, dtype=pytensor.config.floatX),
+                np.asarray(y_val, dtype=pytensor.config.floatX),
+                index.astype("int64"),
+                known.astype(pytensor.config.floatX),
+                self.n_iter_no_change,
+                self.tol,
+            ]
+        outputs = self._fit_function(*inputs)
+        if stops_early:
+            *outputs, self.validation_loss_, best_iteration = outputs
+            self.best_iteration_ = int(best_iteration)
+            self.n_iter_ = self.best_iteration_ + 1
+        else:
+            self.validation_loss_ = self.best_iteration_ = None
+            self.n_iter_ = len(ranks)
         (
             init,
+            *per_iteration,
+            self.train_loss_,
+            self.group_effects_,
+            self.group_effect_variances_,
+        ) = outputs
+        # With early stopping, the trees and the variances after the best iteration are dropped.
+        (
             self.features_,
             self.bins_,
             self.thresholds_,
@@ -357,10 +496,7 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             self.counts_,
             self.depths_,
             self.variances_,
-            self.train_loss_,
-            self.group_effects_,
-            self.group_effect_variances_,
-        ) = outputs
+        ) = (array[: self.n_iter_] for array in per_iteration)
         self.init_ = float(init)
         self.noise_variance_, self.group_variance_ = (
             float(v) for v in self.variances_[-1]
@@ -373,8 +509,9 @@ class GPBoostRegressor(BaseHistGradientBoosting):
 
         Parameters
         ----------
-        groups : array of shape (n,)
-            The group label of each row.
+        groups : array of shape (n,) or None
+            The group label of each row. None means that every row belongs to
+            a new group.
         n_rows : int
             The number of rows, n.
 
@@ -392,6 +529,8 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         ValueError
             If groups is invalid, as described in check_groups.
         """
+        if groups is None:
+            return np.zeros(n_rows, dtype=int), np.zeros(n_rows, dtype=bool)
         groups = check_groups(groups, n_rows, self.groups_)
         index = np.searchsorted(self.groups_, groups)
         index = np.minimum(index, len(self.groups_) - 1)
@@ -473,11 +612,7 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             If X or groups is invalid.
         """
         fixed = self.predict_fixed(X)
-        if groups is None:
-            index = np.zeros(len(fixed), dtype=int)
-            known = np.zeros(len(fixed), dtype=bool)
-        else:
-            index, known = self._group_index(groups, len(fixed))
+        index, known = self._group_index(groups, len(fixed))
         predictions = fixed + np.where(known, self.group_effects_[index], 0.0)
         if not return_std:
             return predictions

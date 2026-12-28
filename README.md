@@ -57,7 +57,34 @@ model.fit(X_train, y_train, groups=store_train)
 predictions, std = model.predict(X_test, groups=store_test, return_std=True)
 ```
 
-Rows from a group that the model has not seen are predicted from the features alone. The model can overfit when `max_iter` is too large, so choose this setting with held-out rows.
+Rows from a group that the model has not seen are predicted from the features alone. The model can overfit when `max_iter` is too large, so choose this setting with held-out rows, or let early stopping choose it.
+
+### Early stopping
+
+Every boosting estimator can stop the training when the loss on validation rows, which no tree is fitted to, stops improving. You can then set the number of trees generously, and the fit ends when more trees no longer help. Early stopping is off by default.
+
+```python
+from pytensor_trees import HistGradientBoostingRegressor, XGBRegressor
+
+# This model holds out 10% of the training rows for validation.
+model = HistGradientBoostingRegressor(max_iter=1000, early_stopping=True)
+model.fit(X_train, y_train)
+print(model.n_iter_, model.validation_loss_)
+
+# This model uses your own validation rows.
+model = XGBRegressor(n_estimators=1000, early_stopping_rounds=10)
+model.fit(X_train, y_train, eval_set=[(X_val, y_val)])
+print(model.best_iteration_, model.validation_score_)
+```
+
+The settings and the stopping rule of each estimator follow the library that it is modeled on.
+
+| Estimators | Setting that turns it on | Validation rows | Trees that the model keeps |
+| --- | --- | --- | --- |
+| `GradientBoostingRegressor`, `GradientBoostingClassifier` | `n_iter_no_change=10` | `X_val` and `y_val` in `fit`, or a held-out share | All trees that were fitted |
+| `HistGradientBoostingRegressor`, `HistGradientBoostingClassifier` | `early_stopping=True` or `"auto"` | `X_val` and `y_val` in `fit`, or a held-out share | All trees that were fitted |
+| `XGBRegressor`, `XGBClassifier` | `early_stopping_rounds=10` | `eval_set` in `fit` | The trees up to the best round |
+| `GPBoostRegressor` | `early_stopping=True` or `"auto"` | `X_val`, `y_val`, and `groups_val` in `fit`, or a held-out share | The trees up to the best iteration |
 
 ## Examples
 
@@ -71,7 +98,7 @@ Rows from a group that the model has not seen are predicted from the features al
 ## Current limits
 
 - Missing values, infinite values, and categorical features are not supported. `fit` and the prediction methods raise an error when the data contains missing or infinite values, or text where numbers are needed.
-- The boosting models do not stop early, so they always fit the number of trees that you ask for.
+- Early stopping always uses the loss of the model or its default metric, and other metrics are not supported.
 - `GPBoostRegressor` supports one grouping variable and targets with normally distributed noise.
 
 ## Development
@@ -89,7 +116,7 @@ The finished steps come first, and the open steps follow in the order in which t
 - [x] **Histogram gradient boosting** works, including monotonic and interaction constraints.
 - [x] **Boosting with group effects** works for one grouping variable.
 - [x] **Input checks** give clear errors for invalid data in every estimator.
-- [ ] **Early stopping** will end training when the score on held-out rows stops improving, in every boosting estimator.
+- [x] **Early stopping** ends training when the loss on held-out rows stops improving, in every boosting estimator.
 - [ ] **Categorical features** will be supported without encoding them as ordered numbers.
 - [ ] **Missing feature values** will be handled by the trees.
 - [ ] **Tree uncertainty** will be included in the standard deviations that `GPBoostRegressor` returns.
