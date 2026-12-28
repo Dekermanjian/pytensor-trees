@@ -4,14 +4,21 @@ Each estimator builds the fitting and prediction graphs for its max_depth, its k
 compiles them with pytensor.function, and reuses the compiled functions for every later call to fit and predict. The
 random numbers for subsample and colsample_bynode are drawn in NumPy by fit and passed to the compiled fitting
 function as inputs, and so are the learning rate and the four regularization settings. With the optional setting
-max_bins, the bins are also computed in NumPy, once for the whole model.
+max_bins, the bins are also computed in NumPy, once for the whole model. With the optional setting
+early_stopping_rounds, the fitting function also takes validation rows and stops when their metric stops improving.
 """
 
 import numpy as np
 import pytensor
 import pytensor.tensor as pt
 
-from .._validation import check_features, check_new_features, check_targets
+from .._early_stopping import check_patience, encode_validation_targets
+from .._validation import (
+    check_features,
+    check_new_features,
+    check_targets,
+    check_validation_data,
+)
 from ..boosting._losses import encode_boosting_targets
 from ..forest._sampling import draw_feature_ranks
 from ..tree._binning import bin_features, compute_bin_edges
@@ -68,25 +75,47 @@ class BaseXGBoost:
         tree_method="exact". An integer of at least 2 turns on the binned
         split search of the subpackage tree, with at most max_bins bins per
         feature. The bins are computed once for the whole model.
+    early_stopping_rounds : int or None, default None
+        None means that every round is fitted. An integer P of at least 1
+        turns on early stopping, as in XGBoost. fit then needs validation
+        rows in its argument eval_set, and it measures their evaluation metric
+        after each round. The training ends when P rounds in a row have not
+        lowered the best metric so far, and the trees after the best round are
+        dropped.
 
     Attributes set by fit
     ---------------------
+    n_estimators_ : int
+        The number of rounds whose trees the model keeps. It is
+        n_estimators, or best_iteration_ + 1 with early stopping.
+    best_iteration_ : int or None
+        The round with the best metric of the validation rows, counted from 0.
+        It is None without early stopping. XGBoost keeps the trees of the
+        later rounds and leaves them out of its predictions, while the package
+        drops them, which gives the same predictions.
+    best_score_ : float or None
+        The metric of the validation rows after the best round, or None
+        without early stopping.
     init_ : float array of shape (K,)
         The starting raw prediction.
-    features_ : int array of shape (n_estimators, K, 2**max_depth - 1)
+    features_ : int array of shape (n_estimators_, K, 2**max_depth - 1)
         Entry [s, k] holds the split features of tree k of round s in heap
         order.
-    thresholds_ : float array of shape (n_estimators, K, 2**max_depth - 1)
+    thresholds_ : float array of shape (n_estimators_, K, 2**max_depth - 1)
         The thresholds of every tree in heap order.
-    gains_ : float32 array of shape (n_estimators, K, 2**max_depth - 1)
+    gains_ : float32 array of shape (n_estimators_, K, 2**max_depth - 1)
         The gain of every split, or 0 for a node without a split.
-    leaf_values_ : float array of shape (n_estimators, K, 2**max_depth)
+    leaf_values_ : float array of shape (n_estimators_, K, 2**max_depth)
         The leaf values of every tree, after the learning rate multiplies
         them, as in XGBoost.
-    train_score_ : float array of shape (n_estimators,)
+    train_score_ : float array of shape (R,)
         XGBoost's default evaluation metric of the training rows after each
         round: "rmse" for regression, "logloss" for two classes, and
-        "mlogloss" for more classes.
+        "mlogloss" for more classes. R is the number of rounds that ran, which
+        includes the rounds after the best one.
+    validation_score_ : float array of shape (R,) or None
+        The same metric of the validation rows after each round that ran, or
+        None without early stopping.
     loss_ : str
         The name of the loss: "squared_error", "binomial", or "multinomial".
     n_node_features_ : int
@@ -113,6 +142,7 @@ class BaseXGBoost:
         colsample_bynode=1.0,
         random_state=None,
         max_bins=None,
+        early_stopping_rounds=None,
     ):
         """Store the settings. Nothing is compiled until fit is called."""
         if int(n_estimators) < 1:
@@ -148,13 +178,26 @@ class BaseXGBoost:
         self.colsample_bynode = float(colsample_bynode)
         self.random_state = random_state
         self.max_bins = None if max_bins is None else int(max_bins)
+        self.early_stopping_rounds = check_patience(
+            "early_stopping_rounds", early_stopping_rounds, optional=True
+        )
 
-    def _compile(self, loss):
+    def _compile(self, loss, stops_early=False):
         """Build the fitting and prediction graphs for the given loss and compile them.
 
         The compiled functions are stored as self._fit_function and
         self._predict_function. With binning, the fitting function also takes
-        the binned features and the bin edges as inputs.
+        the binned features and the bin edges as inputs. With early stopping,
+        it also takes the validation rows and early_stopping_rounds, and it
+        also returns the validation metric of every round and the best round.
+
+        Parameters
+        ----------
+        loss : str
+            The name of the loss.
+        stops_early : bool, default False
+            Whether the fitting graph stops early. A graph without early
+            stopping does no extra work.
         """
         X = pt.matrix("X")
         Y = pt.matrix("Y")
@@ -172,36 +215,27 @@ class BaseXGBoost:
             )
         ]
         inputs = [X, Y, weights, ranks, n_node_features, *settings]
-        if self.max_bins is None:
-            graph = build_xgb_fit_graph(
-                X, Y, weights, ranks, n_node_features, *settings, loss, self.max_depth
-            )
-        else:
-            X_binned = pt.lmatrix("X_binned")
-            bin_edges = pt.matrix("bin_edges")
-            graph = build_xgb_fit_graph(
-                X,
-                Y,
-                weights,
-                ranks,
-                n_node_features,
-                *settings,
-                loss,
-                self.max_depth,
-                X_binned,
-                bin_edges,
-            )
-            inputs += [X_binned, bin_edges]
+        optional = {}
+        if self.max_bins is not None:
+            optional["X_binned"] = pt.lmatrix("X_binned")
+            optional["bin_edges"] = pt.matrix("bin_edges")
+        if stops_early:
+            optional["X_val"] = pt.matrix("X_val")
+            optional["Y_val"] = pt.matrix("Y_val")
+            optional["early_stopping_rounds"] = pt.lscalar("early_stopping_rounds")
+        graph = build_xgb_fit_graph(*inputs, loss, self.max_depth, **optional)
+        outputs = [
+            graph["init"],
+            graph["features"],
+            graph["thresholds"],
+            graph["gains"],
+            graph["leaf_values"],
+            graph["train_metric"],
+        ]
+        if stops_early:
+            outputs += [graph["validation_metric"], graph["best_iteration"]]
         self._fit_function = pytensor.function(
-            inputs,
-            [
-                graph["init"],
-                graph["features"],
-                graph["thresholds"],
-                graph["gains"],
-                graph["leaf_values"],
-                graph["train_metric"],
-            ],
+            inputs + list(optional.values()), outputs
         )
 
         X_new = pt.matrix("X_new")
@@ -216,11 +250,17 @@ class BaseXGBoost:
             [X_new, init, features, thresholds, leaf_values], [raw, values]
         )
 
-        # The depth, the kind of split search, and the loss are recorded, so that fit can recompile if any of them
-        # changes later. The other settings are inputs of the compiled functions, so they can change freely.
-        self._compiled_setup = (self.max_depth, self.max_bins is not None, loss)
+        # The depth, the kind of split search, the loss, and the use of early stopping are recorded, so that fit can
+        # recompile if any of them changes later. The other settings are inputs of the compiled functions, so they
+        # can change freely.
+        self._compiled_setup = (
+            self.max_depth,
+            self.max_bins is not None,
+            loss,
+            stops_early,
+        )
 
-    def fit(self, X, y):
+    def fit(self, X, y, eval_set=None):
         """Draw the random numbers, fit every round, and return self.
 
         Parameters
@@ -230,6 +270,12 @@ class BaseXGBoost:
         y : array-like of shape (n,)
             The training targets. They are finite numbers for regression, and
             sortable labels for classification.
+        eval_set : list of one tuple (X_val, y_val) or None, default None
+            The validation rows for early stopping, in the form that XGBoost
+            uses. X_val has shape (v, F), and y_val has shape (v,). It is
+            required when early_stopping_rounds is set, and it is not allowed
+            otherwise. XGBoost also accepts several pairs, but the package
+            accepts only one.
 
         Returns
         -------
@@ -239,13 +285,16 @@ class BaseXGBoost:
         Raises
         ------
         TypeError
-            If X or y is a sparse matrix.
+            If X, y, X_val, or y_val is a sparse matrix.
         ValueError
             If X or y is invalid, as described in check_features and
-            check_targets.
+            check_targets, if the validation rows cannot be used, as described
+            in check_validation_data, or if only one of eval_set and
+            early_stopping_rounds is set.
         """
         X = check_features(X)
         y = check_targets(y, len(X), self.task)
+        validation = self._check_eval_set(eval_set, X, y)
         n_rows, n_features = X.shape
         # The number of trees per round depends on the number of classes, which the target matrix reveals.
         n_trees = encode_boosting_targets(y, self.task)[0].shape[1]
@@ -264,15 +313,84 @@ class BaseXGBoost:
         ranks = ranks.reshape(
             self.n_estimators, n_trees, 2**self.max_depth - 1, n_features
         )
-        return self._fit_with_draws(X, y, weights, ranks)
+        return self._fit_with_draws(X, y, weights, ranks, validation)
 
-    def _fit_with_draws(self, X, y, weights, ranks):
+    def _check_eval_set(self, eval_set, X, y):
+        """Check the argument eval_set of fit, and return its validation rows.
+
+        Parameters
+        ----------
+        eval_set : list of one tuple (X_val, y_val) or None
+            The argument of fit.
+        X : array of shape (n, F)
+            The checked training features.
+        y : array of shape (n,)
+            The checked training targets.
+
+        Returns
+        -------
+        validation : tuple of (array, array) or None
+            The checked features and targets of the validation rows, or None
+            without early stopping.
+
+        Raises
+        ------
+        TypeError
+            If X_val or y_val is a sparse matrix.
+        ValueError
+            If only one of eval_set and early_stopping_rounds is set, or if
+            eval_set is invalid.
+        """
+        if eval_set is None:
+            if self.early_stopping_rounds is not None:
+                raise ValueError(
+                    "early_stopping_rounds needs validation rows. Pass them to fit as eval_set=[(X_val, y_val)]."
+                )
+            return None
+        if self.early_stopping_rounds is None:
+            raise ValueError(
+                "eval_set is used only for early stopping, which is off. Set early_stopping_rounds to turn it on."
+            )
+        if (
+            not isinstance(eval_set, (list, tuple))
+            or len(eval_set) != 1
+            or not isinstance(eval_set[0], (list, tuple))
+            or len(eval_set[0]) != 2
+        ):
+            raise ValueError(
+                "eval_set must be a list with exactly one pair, [(X_val, y_val)]."
+            )
+        return check_validation_data(*eval_set[0], X, y, self.task)
+
+    def _fit_with_draws(self, X, y, weights, ranks, validation=None):
         """Fit every round with the given random numbers, and return self.
 
         fit calls this method with numbers drawn from random_state. Calling it
-        directly lets the caller choose them. weights has shape
-        (n_estimators, K, n), and ranks has shape (n_estimators, K,
-        2**max_depth - 1, F).
+        directly lets the caller choose them.
+
+        Parameters
+        ----------
+        X : array of shape (n, F)
+            The training features.
+        y : array of shape (n,)
+            The training targets.
+        weights : float array of shape (n_estimators, K, n)
+            The row weights of every tree of every round.
+        ranks : int array of shape (n_estimators, K, 2**max_depth - 1, F)
+            The drawing orders of the features for every tree of every round.
+        validation : tuple of (array, array) or None, default None
+            The features and the targets of the validation rows. Early
+            stopping is on when it is not None.
+
+        Returns
+        -------
+        self : BaseXGBoost
+            The fitted estimator.
+
+        Raises
+        ------
+        ValueError
+            If a classifier gets targets with only one class.
         """
         X = np.asarray(X, dtype=pytensor.config.floatX)
         Y, classes, loss = encode_boosting_targets(y, self.task)
@@ -280,12 +398,14 @@ class BaseXGBoost:
             self.classes_ = classes
         self.loss_ = loss
         self.n_node_features_ = features_per_node(self.colsample_bynode, X.shape[1])
+        stops_early = validation is not None
         if getattr(self, "_compiled_setup", None) != (
             self.max_depth,
             self.max_bins is not None,
             loss,
+            stops_early,
         ):
-            self._compile(loss)
+            self._compile(loss, stops_early)
         weights = np.asarray(weights, dtype=pytensor.config.floatX)
         ranks = np.asarray(ranks, dtype="int64")
         settings = [
@@ -300,15 +420,35 @@ class BaseXGBoost:
             # The bins depend only on X, so one set of bins serves every tree.
             self.bin_edges_ = compute_bin_edges(X, self.max_bins)
             inputs += [bin_features(X, self.bin_edges_), self.bin_edges_]
-        outputs = self._fit_function(*inputs)
+        if stops_early:
+            X_val, y_val = validation
+            inputs += [
+                np.asarray(X_val, dtype=pytensor.config.floatX),
+                encode_validation_targets(y_val, classes),
+                self.early_stopping_rounds,
+            ]
         (
             self.init_,
-            self.features_,
-            self.thresholds_,
-            self.gains_,
-            self.leaf_values_,
+            features,
+            thresholds,
+            gains,
+            leaf_values,
             self.train_score_,
-        ) = outputs
+            *validation_outputs,
+        ) = self._fit_function(*inputs)
+        if stops_early:
+            self.validation_score_ = validation_outputs[0]
+            self.best_iteration_ = int(validation_outputs[1])
+            self.best_score_ = float(self.validation_score_[self.best_iteration_])
+            self.n_estimators_ = self.best_iteration_ + 1
+        else:
+            self.validation_score_ = self.best_iteration_ = self.best_score_ = None
+            self.n_estimators_ = len(features)
+        # With early stopping, the trees after the best round are dropped.
+        self.features_ = features[: self.n_estimators_]
+        self.thresholds_ = thresholds[: self.n_estimators_]
+        self.gains_ = gains[: self.n_estimators_]
+        self.leaf_values_ = leaf_values[: self.n_estimators_]
         self.n_features_in_ = X.shape[1]
         return self
 

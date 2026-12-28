@@ -7,14 +7,20 @@ module _grower grows each tree leaf by leaf, and the module _splitter finds the 
 over the iterations and over the trees of each iteration, and it builds the graph that sends new rows down the fitted
 trees.
 
+For early stopping, the fitting graph also takes validation rows, which no tree is fitted to. The loop then carries
+their raw predictions as well, measures their loss after every iteration, and ends when the rule of the module
+_early_stopping says that the loss has stopped improving.
+
 In the shapes in the docstrings, S is the number of iterations, K is the number of trees per iteration, n is the
-number of rows, F is the number of features, N = 2 * max_leaf_nodes - 1 is the number of node slots of a tree, and G
-is the number of interaction groups.
+number of rows, F is the number of features, N = 2 * max_leaf_nodes - 1 is the number of node slots of a tree, G is
+the number of interaction groups, and v is the number of validation rows.
 """
 
 import pytensor
 import pytensor.tensor as pt
+from pytensor.scan.utils import until
 
+from .._early_stopping import better_than_the_reference_loss, start_of_losses
 from ..boosting._losses import initial_raw_prediction, raw_to_values
 from ._grower import build_hist_tree_graph, constraint_tensors
 from ._losses import gradient_and_hessian, training_loss
@@ -181,6 +187,10 @@ def build_hist_fit_graph(
     loss,
     monotonic_cst=None,
     interaction_groups=None,
+    X_val=None,
+    Y_val=None,
+    n_iter_no_change=None,
+    tol=None,
 ):
     """Build the symbolic graph that fits every iteration of a histogram gradient boosting model.
 
@@ -216,6 +226,18 @@ def build_hist_fit_graph(
     interaction_groups : bool tensor of shape (G, F) or None, default None
         True where interaction group g holds feature f. None means no
         constraint.
+    X_val : float tensor of shape (v, F), optional
+        The feature values of the validation rows, not their bins. When it is given, the graph also measures the
+        loss of these rows after every iteration, and the loop ends as soon as
+        better_than_the_reference_loss says so. Y_val, n_iter_no_change, and
+        tol must then be given as well.
+    Y_val : float tensor of shape (v, K), optional
+        The target matrix of the validation rows, from
+        encode_validation_targets.
+    n_iter_no_change : int or int scalar tensor, optional
+        The patience P of the stopping rule.
+    tol : float or float scalar tensor, optional
+        The tolerance of the stopping rule.
 
     Returns
     -------
@@ -226,7 +248,9 @@ def build_hist_fit_graph(
         describes tree k of iteration s. "train_loss" holds the training
         loss after every iteration, with shape (S,). "raw" holds the raw
         predictions of the training rows after the last iteration, with
-        shape (n, K).
+        shape (n, K). With validation rows, "validation_loss" holds their
+        loss after every iteration, with shape (S,), and S is the number of
+        iterations that ran before the loop ended.
     """
     X_binned = pt.as_tensor_variable(X_binned)
     Y = pt.as_tensor_variable(Y)
@@ -288,6 +312,104 @@ def build_hist_fit_graph(
         return (
             (stage["raw"],) + tuple(stage[key] for key in TREE_KEYS) + (stage["loss"],)
         )
+
+    def fit_and_validate_one_iteration(
+        stage_rank, raw, raw_val, losses, X_val, Y_val, tol, *inputs
+    ):
+        """Fit one iteration, measure the loss of the validation rows, and decide whether the loop ends.
+
+        pytensor.scan calls this function once, with symbolic stand-ins for the
+        values of one iteration. It passes one row of the sequence first, then
+        the state after the previous iteration, and then the values that stay
+        the same.
+
+        Parameters
+        ----------
+        stage_rank : int tensor of shape (K, N, F)
+            The drawing orders of the features for every tree of this iteration.
+        raw : float tensor of shape (n, K)
+            The raw predictions of the training rows before this iteration.
+        raw_val : float tensor of shape (v, K)
+            The raw predictions of the validation rows before this iteration.
+        losses : float tensor of shape (P + 1,)
+            The state of the stopping rule, from start_of_losses or from the
+            previous iteration.
+        X_val : float tensor of shape (v, F)
+            The feature values of the validation rows, not their bins.
+        Y_val : float tensor of shape (v, K)
+            The target matrix of the validation rows.
+        tol : float scalar tensor
+            The tolerance of the stopping rule.
+        *inputs : tensors
+            The remaining arguments of fit_one_iteration, in its order, from
+            X_binned to interaction_groups.
+
+        Returns
+        -------
+        outputs : tuple of tensors
+            The first three entries are raw, raw_val, and losses after this
+            iteration, which scan passes to the next iteration. The other
+            entries are the arrays of the iteration's trees in the order of
+            TREE_KEYS, the training loss, and the validation loss.
+        condition : pytensor.scan.utils.until
+            The condition that ends the loop after this iteration when the
+            stopping rule says so.
+        """
+        raw, *trees, train_loss = fit_one_iteration(stage_rank, raw, *inputs)
+        tree = dict(zip(TREE_KEYS, trees))
+        # The prediction graph with a single iteration and a start of 0 gives this iteration's change of the raw
+        # predictions. Every row reaches its leaf after as many steps as the deepest tree has levels.
+        update_val, _ = build_hist_predict_graph(
+            X_val,
+            pt.zeros((Y_val.shape[1],), dtype=pytensor.config.floatX),
+            tree["features"][None],
+            tree["thresholds"][None],
+            tree["left_children"][None],
+            tree["values"][None],
+            loss,
+            pt.maximum(tree["depths"].max(), 1),
+        )
+        raw_val = raw_val + update_val
+        validation_loss = training_loss(Y_val, raw_val, loss)
+        losses, stop = better_than_the_reference_loss(losses, validation_loss, tol)
+        outputs = (raw, raw_val, losses, *trees, train_loss, validation_loss)
+        return outputs, until(stop)
+
+    if X_val is not None:
+        X_val = pt.as_tensor_variable(X_val)
+        Y_val = pt.as_tensor_variable(Y_val)
+        raw_val = (
+            pt.zeros((X_val.shape[0], Y_val.shape[1]), dtype=pytensor.config.floatX)
+            + init[None, :]
+        )
+        # As in scikit-learn, the loss of the starting prediction counts as the first loss of the rule.
+        losses = start_of_losses(
+            pt.as_tensor_variable(n_iter_no_change) + 1,
+            training_loss(Y_val, raw_val, loss),
+        )
+        raw_by_iteration, _, _, *trees, train_loss, validation_loss = pytensor.scan(
+            fit_and_validate_one_iteration,
+            sequences=[ranks],
+            outputs_info=[raw, raw_val, losses] + [None] * (len(TREE_KEYS) + 2),
+            non_sequences=[
+                X_val,
+                Y_val,
+                pt.as_tensor_variable(tol),
+                X_binned,
+                Y,
+                bin_thresholds,
+                *settings,
+            ],
+            return_updates=False,
+        )
+        graph = dict(zip(TREE_KEYS, trees))
+        graph.update(
+            init=init,
+            train_loss=train_loss,
+            validation_loss=validation_loss,
+            raw=raw_by_iteration[-1],
+        )
+        return graph
 
     # outputs_info gives the first output its starting value, so scan feeds each step's raw predictions into the
     # next step. The other outputs are not fed back, which None marks.

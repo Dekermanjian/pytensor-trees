@@ -17,14 +17,22 @@ Before the first iteration, F starts at the mean of y, as in GPBoost, and the va
 of that constant. After the last iteration, the group effects are estimated from the final residuals with the
 variances of the last iteration.
 
+For early stopping, the fitting graph also takes validation rows, which no tree is fitted to. The loop then measures
+the mean squared error of their predictions after every iteration, and it ends when the rule of the module
+_early_stopping says that the error has stopped improving. The group effects and the variances then come from the best
+iteration.
+
 In the shapes in the docstrings, S is the number of iterations, n is the number of rows, F is the number of features,
-J is the number of groups, N = 2 * max_leaf_nodes - 1 is the number of node slots of a tree, and G is the number of
-interaction groups.
+J is the number of groups, N = 2 * max_leaf_nodes - 1 is the number of node slots of a tree, G is the number of
+interaction groups, and v is the number of validation rows.
 """
 
+import numpy as np
 import pytensor
 import pytensor.tensor as pt
+from pytensor.scan.utils import until
 
+from .._early_stopping import better_than_the_best_loss
 from ..hist._builder import build_hist_predict_graph
 from ..hist._grower import build_hist_tree_graph, constraint_tensors
 from ._random_effects import (
@@ -68,6 +76,12 @@ def build_gpboost_fit_graph(
     n_variance_steps,
     monotonic_cst=None,
     interaction_groups=None,
+    X_val=None,
+    y_val=None,
+    groups_val=None,
+    known_val=None,
+    n_iter_no_change=None,
+    tol=None,
 ):
     """Build the symbolic graph that fits every iteration of a GPBoost-style model.
 
@@ -109,6 +123,25 @@ def build_gpboost_fit_graph(
     interaction_groups : bool tensor of shape (G, F) or None, default None
         True where interaction group g holds feature f. None means no
         constraint.
+    X_val : float tensor of shape (v, F), optional
+        The feature values of the validation rows, not their bins. When it is
+        given, the graph also measures the mean squared error of the
+        predictions for these rows after every iteration, including the
+        group effects. The loop ends as soon as better_than_the_best_loss
+        says so, and the group effects belong to the best iteration instead
+        of the last one. The next five arguments must then be given as well.
+    y_val : float tensor of shape (v,), optional
+        The targets of the validation rows.
+    groups_val : int tensor of shape (v,), optional
+        The training group of each validation row, coded from 0 to J - 1, or
+        any of these numbers for a row of a new group.
+    known_val : float tensor of shape (v,), optional
+        1 for a validation row of a training group, and 0 for a row of a new
+        group, whose effect is predicted as 0.
+    n_iter_no_change : int or int scalar tensor, optional
+        The patience P of the stopping rule.
+    tol : float or float scalar tensor, optional
+        The tolerance of the stopping rule.
 
     Returns
     -------
@@ -125,7 +158,12 @@ def build_gpboost_fit_graph(
         "raw" holds F for the training rows after the last iteration, with
         shape (n,). "group_effects" and "group_effect_variances" have shape
         (J,) and hold the estimate of each group's effect and its posterior
-        variance after the last iteration.
+        variance after the last iteration. With validation rows, S is the
+        number of iterations that ran before the loop ended,
+        "validation_loss" holds the mean squared error of the validation rows
+        after every iteration, with shape (S,), and "best_iteration" is the
+        iteration with the best error, counted from 0. "raw", "group_effects",
+        and "group_effect_variances" then belong to the best iteration.
     """
     X_binned = pt.as_tensor_variable(X_binned)
     y = pt.as_tensor_variable(y)
@@ -245,6 +283,175 @@ def build_gpboost_fit_graph(
         return (
             (raw_next, log_variances) + tree_arrays + (loss / residual_next.shape[0],)
         )
+
+    def fit_and_validate_one_iteration(
+        rank,
+        iteration,
+        raw,
+        log_variances,
+        raw_val,
+        best_loss,
+        best_iteration,
+        X_val,
+        y_val,
+        groups_val,
+        known_val,
+        n_iter_no_change,
+        tol,
+        *inputs,
+    ):
+        """Fit one iteration, measure the error of the validation rows, and decide whether the loop ends.
+
+        pytensor.scan calls this function once, with symbolic stand-ins for the
+        values of one iteration. It passes one row of each sequence first, then
+        the state after the previous iteration, and then the values that stay
+        the same.
+
+        Parameters
+        ----------
+        rank : int tensor of shape (N, F)
+            The drawing orders of the features for the tree of this iteration.
+        iteration : int scalar tensor
+            The number of this iteration, counted from 0.
+        raw : float tensor of shape (n,)
+            F for the training rows before this iteration.
+        log_variances : float tensor of shape (2,)
+            The logarithms of the noise variance and of the group variance
+            before this iteration.
+        raw_val : float tensor of shape (v,)
+            F for the validation rows before this iteration, without the group
+            effects.
+        best_loss : float scalar tensor
+            The best validation error before this iteration. It is +inf before
+            the first iteration.
+        best_iteration : int scalar tensor
+            The iteration of the best error, counted from 0.
+        X_val : float tensor of shape (v, F)
+            The feature values of the validation rows, not their bins.
+        y_val : float tensor of shape (v,)
+            The targets of the validation rows.
+        groups_val : int tensor of shape (v,)
+            The training group of each validation row, coded from 0 to J - 1.
+        known_val : float tensor of shape (v,)
+            1 for a validation row of a training group, and 0 for a row of a new
+            group.
+        n_iter_no_change : int scalar tensor
+            The patience P of the stopping rule.
+        tol : float scalar tensor
+            The tolerance of the stopping rule.
+        *inputs : tensors
+            The remaining arguments of fit_one_iteration, in its order, from
+            X_binned to interaction_groups.
+
+        Returns
+        -------
+        outputs : tuple of tensors
+            The first five entries are raw, log_variances, raw_val, best_loss,
+            and best_iteration after this iteration, which scan passes to the
+            next iteration. The other entries are the arrays of the iteration's
+            tree in the order of TREE_KEYS, the training loss, the validation
+            error, and the group effects, which have shape (J,).
+        condition : pytensor.scan.utils.until
+            The condition that ends the loop after this iteration when the
+            stopping rule says so.
+        """
+        _, y, groups, counts, *_ = inputs
+        raw, log_variances, *trees, train_loss = fit_one_iteration(
+            rank, raw, log_variances, *inputs
+        )
+        tree = dict(zip(TREE_KEYS, trees))
+        # The prediction graph with a single tree and a start of 0 gives this iteration's change of F.
+        raw_val = raw_val + build_gpboost_predict_graph(
+            X_val,
+            0.0,
+            tree["features"][None],
+            tree["thresholds"][None],
+            tree["left_children"][None],
+            tree["values"][None],
+            pt.maximum(tree["depths"].max(), 1),
+        )
+        # These are the group effects that the model would have if the training ended here.
+        effects = group_effects(
+            y - raw, groups, counts, pt.exp(log_variances[0]), pt.exp(log_variances[1])
+        )
+        predictions = raw_val + known_val * effects[groups_val]
+        validation_loss = pt.mean((y_val - predictions) ** 2)
+        best_loss, best_iteration, stop = better_than_the_best_loss(
+            best_loss, best_iteration, validation_loss, iteration, n_iter_no_change, tol
+        )
+        outputs = (
+            raw,
+            log_variances,
+            raw_val,
+            best_loss,
+            best_iteration,
+            *trees,
+            train_loss,
+            validation_loss,
+            effects,
+        )
+        return outputs, until(stop)
+
+    if X_val is not None:
+        X_val = pt.as_tensor_variable(X_val)
+        # In this form of the starting value, scan keeps only the newest F of the training rows, and not the F of every
+        # iteration. The test of the loop's states checks this.
+        raw = pt.zeros((y.shape[0],), dtype=pytensor.config.floatX) + init
+        (
+            raw_by_iteration,
+            log_variances_by_iteration,
+            _,
+            _,
+            best_iterations,
+            *trees,
+            train_loss,
+            validation_loss,
+            effects_by_iteration,
+        ) = pytensor.scan(
+            fit_and_validate_one_iteration,
+            sequences=[ranks, pt.arange(ranks.shape[0])],
+            outputs_info=[
+                raw,
+                log_variances,
+                pt.zeros((X_val.shape[0],), dtype=pytensor.config.floatX) + init,
+                pt.constant(np.inf, dtype=pytensor.config.floatX),
+                pt.constant(0, dtype="int64"),
+            ]
+            + [None] * (len(TREE_KEYS) + 3),
+            non_sequences=[
+                X_val,
+                pt.as_tensor_variable(y_val),
+                pt.as_tensor_variable(groups_val),
+                pt.as_tensor_variable(known_val),
+                pt.as_tensor_variable(n_iter_no_change),
+                pt.as_tensor_variable(tol),
+                X_binned,
+                y,
+                groups,
+                counts,
+                bin_thresholds,
+                low,
+                high,
+                *settings,
+            ],
+            return_updates=False,
+        )
+        best_iteration = best_iterations[-1]
+        variances = pt.exp(log_variances_by_iteration)
+        graph = dict(zip(TREE_KEYS, trees))
+        graph.update(
+            init=init,
+            variances=variances,
+            train_loss=train_loss,
+            validation_loss=validation_loss,
+            best_iteration=best_iteration,
+            raw=raw_by_iteration[best_iteration],
+            group_effects=effects_by_iteration[best_iteration],
+            group_effect_variances=group_effect_variances(
+                counts, variances[best_iteration, 0], variances[best_iteration, 1]
+            ),
+        )
+        return graph
 
     # outputs_info gives the first two outputs their starting values, so scan feeds each iteration's F and log
     # variances into the next iteration. The other outputs are not fed back, which None marks.

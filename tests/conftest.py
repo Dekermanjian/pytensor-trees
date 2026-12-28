@@ -17,8 +17,8 @@ import pytest
 def fit_shared():
     """Return a function that refits a shared estimator of a given class with given settings.
 
-    The function keeps one estimator for each combination of estimator class, max_depth, kind of split search, and
-    number of classes, because together they decide the structure of the compiled graphs. Before each fit, the kept
+    The function keeps one estimator for each combination of estimator class, max_depth, kind of split search, number
+    of classes, and use of early stopping, because together they decide the structure of the compiled graphs. Before each fit, the kept
     estimator receives every setting of a new estimator built from the given settings. No setting of an earlier test
     therefore carries over to a later one.
 
@@ -56,7 +56,18 @@ def fit_shared():
         """
         new = estimator_class(**settings)
         n_classes = len(np.unique(y)) if new.task == "classification" else None
-        key = (estimator_class, new.max_depth, new.max_bins is None, n_classes)
+        # Only the classic and the XGBoost-style estimators are fitted here, and each has its own early-stopping setting.
+        stops_early = any(
+            getattr(new, name, None) is not None
+            for name in ("n_iter_no_change", "early_stopping_rounds")
+        )
+        key = (
+            estimator_class,
+            new.max_depth,
+            new.max_bins is None,
+            n_classes,
+            stops_early,
+        )
         model = shared.setdefault(key, new)
         # The new estimator holds only settings, so copying its attributes replaces every setting and keeps the
         # compiled functions of the shared estimator.

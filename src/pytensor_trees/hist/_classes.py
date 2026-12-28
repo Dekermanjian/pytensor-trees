@@ -1,15 +1,22 @@
 """Histogram gradient boosting estimators with an interface like scikit-learn's.
 
 Each estimator builds the fitting and prediction graphs for its loss, compiles them with pytensor.function, and
-reuses the compiled functions for every later call to fit and predict. Every setting other than the loss is an input
-of the compiled functions, so changing a setting never requires compiling again. The bins and the random feature
-ranks for max_features are computed in NumPy by fit and passed to the compiled fitting function as inputs.
+reuses the compiled functions for every later call to fit and predict. Apart from the loss and the use of early
+stopping, every setting is an input of the compiled functions, so changing it never requires compiling again. The
+bins and the random feature ranks for max_features are computed in NumPy by fit and passed to the compiled fitting
+function as inputs.
 """
 
 import numpy as np
 import pytensor
 import pytensor.tensor as pt
 
+from .._early_stopping import (
+    check_patience,
+    check_validation_settings,
+    encode_validation_targets,
+    prepare_validation_data,
+)
 from .._validation import check_features, check_new_features, check_targets
 from ..boosting._losses import encode_boosting_targets
 from ..forest._sampling import draw_feature_ranks
@@ -24,6 +31,9 @@ from ._constraints import (
 )
 from ._sampling import features_per_split, features_per_split_table
 
+# With early_stopping="auto", a fit with more training rows than this number stops early, as in scikit-learn.
+AUTO_EARLY_STOPPING_ROWS = 10_000
+
 
 class BaseHistGradientBoosting:
     """Fitting and prediction logic shared by the regressor and the classifier.
@@ -31,10 +41,11 @@ class BaseHistGradientBoosting:
     Subclasses set ``task`` to "regression" or "classification" and add the
     public prediction methods. The settings have the same names and the
     same defaults as in scikit-learn's HistGradientBoostingRegressor and
-    HistGradientBoostingClassifier. scikit-learn's settings for missing
-    values, categorical features, sample weights, and early stopping are not
-    supported. The estimators never stop early, which matches
-    scikit-learn's early_stopping=False.
+    HistGradientBoostingClassifier, except that early_stopping is False by
+    default instead of "auto". scikit-learn's settings for missing values,
+    categorical features, and sample weights are not supported. Early
+    stopping always uses the loss of validation rows, which is
+    scikit-learn's scoring="loss".
 
     Parameters
     ----------
@@ -87,39 +98,66 @@ class BaseHistGradientBoosting:
         The seed of the random numbers. They choose the features of each
         split search when max_features is below 1, and the sample of rows
         that the bins are computed from when there are more than 200,000
-        rows. The same integer gives the same model on the same data.
+        rows. They also choose the rows that early stopping holds out. The
+        same integer gives the same model on the same data.
+    early_stopping : bool or "auto", default False
+        Whether the training ends when the loss of validation rows stops
+        improving. No tree is fitted to these rows. "auto" turns early
+        stopping on when fit receives validation rows or more than 10,000
+        training rows.
+    validation_fraction : float, default 0.1
+        The share of the training rows that early stopping holds out for
+        validation when fit receives no validation rows. For classification,
+        every class gives about the same share of its rows. It must be greater
+        than 0 and less than 1.
+    n_iter_no_change : int, default 10
+        The patience P of early stopping. The training ends when none of the
+        newest P validation losses is lower than the loss just before them.
+        The loss of the starting prediction counts as the first loss. It must
+        be at least 1.
+    tol : float, default 1e-7
+        The amount by which a validation loss must be lower than an earlier
+        one to count as an improvement. It must be at least 0.
 
     Attributes
     ----------
+    n_iter_ : int
+        The number of iterations that were fitted. It is max_iter, or less
+        when the training stopped early. As in scikit-learn, it includes the
+        last iterations, which did not improve the validation loss.
     init_ : float array of shape (K,)
         The starting raw prediction, which scikit-learn calls the baseline
         prediction.
     bin_thresholds_ : float array of shape (max_bins, F)
         The bin thresholds from compute_bin_thresholds.
-    features_ : int array of shape (max_iter, K, N)
+    features_ : int array of shape (n_iter_, K, N)
         Entry [s, k] holds the split feature of every slot of tree k of
         iteration s, or -1 for a leaf or an unused slot. N is
         2 * n_leaves_ - 1.
-    bins_ : int array of shape (max_iter, K, N)
+    bins_ : int array of shape (n_iter_, K, N)
         The split bin of every slot, or -1.
-    thresholds_ : float array of shape (max_iter, K, N)
+    thresholds_ : float array of shape (n_iter_, K, N)
         The threshold of every split, or +inf.
-    left_children_ : int array of shape (max_iter, K, N)
+    left_children_ : int array of shape (n_iter_, K, N)
         The slot of every node's left child, or -1. The right child is in the
         next slot.
-    values_ : float array of shape (max_iter, K, N)
+    values_ : float array of shape (n_iter_, K, N)
         The value of every node, after the learning rate multiplies it. Only
         the values of the leaves enter the predictions.
-    gains_ : float array of shape (max_iter, K, N)
+    gains_ : float array of shape (n_iter_, K, N)
         The gain of every split, or 0.
-    counts_ : float array of shape (max_iter, K, N)
+    counts_ : float array of shape (n_iter_, K, N)
         The number of training rows of every node, or 0 for an unused slot.
-    depths_ : int array of shape (max_iter, K, N)
+    depths_ : int array of shape (n_iter_, K, N)
         The depth of every node.
-    train_loss_ : float array of shape (max_iter,)
+    train_loss_ : float array of shape (n_iter_,)
         The training loss after each iteration, on the scale of
         scikit-learn's losses: half the mean squared error for regression,
         and the mean log loss for classification.
+    validation_loss_ : float array of shape (n_iter_,) or None
+        The loss of the validation rows after each iteration, on the same
+        scale as train_loss_. It is None without early stopping. A lower loss
+        is better.
     loss_ : str
         The name of the loss: "squared_error", "binomial", or "multinomial".
     n_leaves_ : int
@@ -149,6 +187,10 @@ class BaseHistGradientBoosting:
         monotonic_cst=None,
         interaction_cst=None,
         random_state=None,
+        early_stopping=False,
+        validation_fraction=0.1,
+        n_iter_no_change=10,
+        tol=1e-7,
     ):
         """Store the settings. Nothing is compiled until fit is called."""
         if not float(learning_rate) > 0:
@@ -183,6 +225,37 @@ class BaseHistGradientBoosting:
         self.monotonic_cst = check_monotonic_cst(monotonic_cst)
         self.interaction_cst = check_interaction_cst(interaction_cst)
         self.random_state = random_state
+        # A NumPy array would make the comparison with "auto" ambiguous, so the type is checked first.
+        if not isinstance(early_stopping, (bool, np.bool_)) and not (
+            isinstance(early_stopping, str) and early_stopping == "auto"
+        ):
+            raise ValueError('early_stopping must be True, False, or "auto".')
+        self.early_stopping = early_stopping
+        self.validation_fraction, self.tol = check_validation_settings(
+            validation_fraction, tol
+        )
+        self.n_iter_no_change = check_patience("n_iter_no_change", n_iter_no_change)
+
+    def _stops_early(self, n_rows, has_validation_data):
+        """Return whether a fit stops early.
+
+        Parameters
+        ----------
+        n_rows : int
+            The number of training rows, before any of them is held out.
+        has_validation_data : bool
+            Whether fit received validation rows.
+
+        Returns
+        -------
+        bool
+            The setting early_stopping, or for "auto", True when fit received
+            validation rows or more than AUTO_EARLY_STOPPING_ROWS training
+            rows.
+        """
+        if self.early_stopping == "auto":
+            return has_validation_data or n_rows > AUTO_EARLY_STOPPING_ROWS
+        return bool(self.early_stopping)
 
     def _tree_size(self):
         """Return the largest number of leaves and the largest depth of a tree, both as whole numbers.
@@ -204,17 +277,23 @@ class BaseHistGradientBoosting:
         depth_limit = self.max_depth if self.max_depth is not None else n_leaves - 1
         return n_leaves, depth_limit
 
-    def _compile(self, loss):
+    def _compile(self, loss, stops_early=False):
         """Build the fitting and prediction graphs for the given loss, and compile them.
 
         The compiled functions are stored as self._fit_function and
-        self._predict_function. Every setting is an input of the fitting
-        function, so the graphs depend only on the loss.
+        self._predict_function. The settings are inputs of the fitting
+        function, so the graphs depend only on the loss and on the use of
+        early stopping. With early stopping, the fitting function also takes
+        the validation rows and the settings of the stopping rule, and it also
+        returns the validation loss of every iteration.
 
         Parameters
         ----------
         loss : str
             The name of the loss.
+        stops_early : bool, default False
+            Whether the fitting graph stops early. A graph without early
+            stopping does no extra work.
         """
         X_binned = pt.lmatrix("X_binned")
         Y = pt.matrix("Y")
@@ -243,26 +322,32 @@ class BaseHistGradientBoosting:
             max_leaf_nodes,
             max_depth,
         ]
-        graph = build_hist_fit_graph(
-            *inputs,
-            loss,
-            monotonic_cst=monotonic_cst,
-            interaction_groups=interaction_groups,
-        )
+        optional = {
+            "monotonic_cst": monotonic_cst,
+            "interaction_groups": interaction_groups,
+        }
+        if stops_early:
+            optional["X_val"] = pt.matrix("X_val")
+            optional["Y_val"] = pt.matrix("Y_val")
+            optional["n_iter_no_change"] = pt.lscalar("n_iter_no_change")
+            optional["tol"] = pt.scalar("tol")
+        graph = build_hist_fit_graph(*inputs, loss, **optional)
+        outputs = [
+            graph["init"],
+            graph["features"],
+            graph["bins"],
+            graph["thresholds"],
+            graph["left_children"],
+            graph["values"],
+            graph["gains"],
+            graph["counts"],
+            graph["depths"],
+            graph["train_loss"],
+        ]
+        if stops_early:
+            outputs.append(graph["validation_loss"])
         self._fit_function = pytensor.function(
-            inputs + [monotonic_cst, interaction_groups],
-            [
-                graph["init"],
-                graph["features"],
-                graph["bins"],
-                graph["thresholds"],
-                graph["left_children"],
-                graph["values"],
-                graph["gains"],
-                graph["counts"],
-                graph["depths"],
-                graph["train_loss"],
-            ],
+            inputs + list(optional.values()), outputs
         )
 
         X_new = pt.matrix("X_new")
@@ -280,10 +365,11 @@ class BaseHistGradientBoosting:
             [raw, predicted],
         )
 
-        # Only the loss changes the structure of the graphs, so fit recompiles only when the loss changes.
-        self._compiled_loss = loss
+        # Only the loss and the use of early stopping change the structure of the graphs, so fit recompiles only when
+        # one of them changes.
+        self._compiled_setup = (loss, stops_early)
 
-    def fit(self, X, y):
+    def fit(self, X, y, X_val=None, y_val=None):
         """Compute the bins, draw the random numbers, fit every iteration, and return self.
 
         Parameters
@@ -293,6 +379,14 @@ class BaseHistGradientBoosting:
         y : array-like of shape (n,)
             The training targets. They are finite numbers for regression, and
             sortable labels for classification.
+        X_val : array-like of shape (v, F) or None, default None
+            The features of rows to validate on. They are allowed only when
+            early_stopping is True or "auto". The trees are then fitted to
+            every row of X. Without them, early stopping holds out a random
+            share of X, which validation_fraction sets.
+        y_val : array-like of shape (v,) or None, default None
+            The targets of the validation rows. For classification, y must
+            hold every label that y_val holds.
 
         Returns
         -------
@@ -302,18 +396,31 @@ class BaseHistGradientBoosting:
         Raises
         ------
         TypeError
-            If X or y is a sparse matrix.
+            If X, y, X_val, or y_val is a sparse matrix.
         ValueError
             If X or y is invalid, as described in check_features and
-            check_targets, or if a constraint does not fit the data.
+            check_targets, if the validation rows cannot be used, as described
+            in prepare_validation_data, or if a constraint does not fit the
+            data.
         """
         X = check_features(X)
         y = check_targets(y, len(X), self.task)
         n_features = X.shape[1]
+        rng = np.random.default_rng(self.random_state)
+        X, y, validation = prepare_validation_data(
+            X,
+            y,
+            X_val,
+            y_val,
+            self.task,
+            self._stops_early(len(X), X_val is not None or y_val is not None),
+            "early_stopping",
+            self.validation_fraction,
+            rng,
+        )
         # The number of trees per iteration depends on the number of classes, which the target matrix reveals.
         n_trees = encode_boosting_targets(y, self.task)[0].shape[1]
         n_leaves, _ = self._tree_size()
-        rng = np.random.default_rng(self.random_state)
         bin_thresholds = compute_bin_thresholds(X, self.max_bins, rng)
         if self.max_features < 1.0:
             ranks = draw_feature_ranks(
@@ -326,9 +433,9 @@ class BaseHistGradientBoosting:
                 (self.max_iter * n_trees, 2 * n_leaves - 1, n_features),
             )
         ranks = ranks.reshape(self.max_iter, n_trees, 2 * n_leaves - 1, n_features)
-        return self._fit_with_draws(X, y, bin_thresholds, ranks)
+        return self._fit_with_draws(X, y, bin_thresholds, ranks, validation)
 
-    def _fit_with_draws(self, X, y, bin_thresholds, ranks):
+    def _fit_with_draws(self, X, y, bin_thresholds, ranks, validation=None):
         """Fit every iteration with the given bins and feature ranks, and return self.
 
         fit calls this method with bins and ranks that it computed itself.
@@ -345,11 +452,23 @@ class BaseHistGradientBoosting:
             The bin thresholds, in the layout of compute_bin_thresholds.
         ranks : int array of shape (max_iter, K, N, F)
             The drawing orders of the features for every slot of every tree.
+        validation : tuple of (array, array) or None, default None
+            The features and the targets of the validation rows. Early
+            stopping is on when it is not None.
 
         Returns
         -------
         self : BaseHistGradientBoosting
             The fitted estimator.
+
+        Raises
+        ------
+        TypeError
+            If monotonic_cst is a dict.
+        ValueError
+            If a classifier gets targets with only one class, or if the
+            monotonic or interaction constraints do not fit the features or
+            the number of classes.
         """
         X = np.asarray(X, dtype=pytensor.config.floatX)
         Y, classes, loss = encode_boosting_targets(y, self.task)
@@ -367,10 +486,11 @@ class BaseHistGradientBoosting:
         self.n_trees_per_iteration_ = Y.shape[1]
         self.n_features_per_split_ = features_per_split(self.max_features, n_features)
         self.n_leaves_, depth_limit = self._tree_size()
-        if getattr(self, "_compiled_loss", None) != loss:
-            self._compile(loss)
+        stops_early = validation is not None
+        if getattr(self, "_compiled_setup", None) != (loss, stops_early):
+            self._compile(loss, stops_early)
         self.bin_thresholds_ = np.asarray(bin_thresholds, dtype=pytensor.config.floatX)
-        outputs = self._fit_function(
+        inputs = [
             bin_features(X, self.bin_thresholds_),
             Y,
             np.asarray(ranks, dtype="int64"),
@@ -383,7 +503,15 @@ class BaseHistGradientBoosting:
             depth_limit,
             monotonic_cst,
             interaction_groups,
-        )
+        ]
+        if stops_early:
+            X_val, y_val = validation
+            inputs += [
+                np.asarray(X_val, dtype=pytensor.config.floatX),
+                encode_validation_targets(y_val, classes),
+                self.n_iter_no_change,
+                self.tol,
+            ]
         (
             self.init_,
             self.features_,
@@ -395,7 +523,10 @@ class BaseHistGradientBoosting:
             self.counts_,
             self.depths_,
             self.train_loss_,
-        ) = outputs
+            *validation_loss,
+        ) = self._fit_function(*inputs)
+        self.validation_loss_ = validation_loss[0] if stops_early else None
+        self.n_iter_ = len(self.features_)
         self.n_features_in_ = n_features
         return self
 

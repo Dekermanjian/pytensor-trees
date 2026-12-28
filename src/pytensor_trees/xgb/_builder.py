@@ -16,14 +16,21 @@ of nodes on a level. The binned split search uses the decision tree's histograms
 node. Only the score of a split is new, and one function scores the candidates of both searches. Afterwards, splits
 whose gain is below the setting gamma are pruned from the bottom up, as XGBoost's exact method does.
 
+For early stopping, the fitting graph also takes validation rows, which no tree is fitted to. The loop over the rounds
+then carries their raw predictions as well, measures their evaluation metric after every round, and ends when the rule
+of the module _early_stopping says that the metric has stopped improving.
+
 In the shapes in the docstrings, S is the number of rounds, K is the number of trees per round, n is the number of
-rows, F is the number of features, D is max_depth, and M is the number of bins per feature.
+rows, F is the number of features, D is max_depth, M is the number of bins per feature, and v is the number of
+validation rows.
 """
 
 import numpy as np
 import pytensor
 import pytensor.tensor as pt
+from pytensor.scan.utils import until
 
+from .._early_stopping import better_than_the_best_loss
 from ..boosting._builder import build_boosting_predict_graph
 from ..boosting._losses import initial_raw_prediction
 from ..forest._builder import weighted_membership
@@ -696,6 +703,9 @@ def build_xgb_fit_graph(
     max_depth,
     X_binned=None,
     bin_edges=None,
+    X_val=None,
+    Y_val=None,
+    early_stopping_rounds=None,
 ):
     """Build the symbolic graph that fits every round of an XGBoost-style model.
 
@@ -722,6 +732,16 @@ def build_xgb_fit_graph(
         given, every tree uses the binned split search.
     bin_edges : float tensor of shape (M, F), optional
         The bin edges, from compute_bin_edges.
+    X_val : float tensor of shape (v, F), optional
+        The validation rows. When it is given, the graph also measures the
+        loss of these rows after every round, and the loop ends as soon as
+        better_than_the_best_loss says so. Y_val and
+        early_stopping_rounds must then be given as well.
+    Y_val : float tensor of shape (v, K), optional
+        The target matrix of the validation rows, from
+        encode_validation_targets.
+    early_stopping_rounds : int or int scalar tensor, optional
+        The patience P of the stopping rule.
 
     Returns
     -------
@@ -734,7 +754,10 @@ def build_xgb_fit_graph(
         in the heap layout. "train_metric" holds the evaluation metric of the
         training rows after every round, with shape (S,). "raw" holds the raw
         predictions of the training rows after the last round, with shape
-        (n, K).
+        (n, K). With validation rows, S is the number of rounds that ran
+        before the loop ended, "validation_metric" holds the evaluation
+        metric of the validation rows after every round, with shape (S,), and
+        "best_iteration" is the round with the best metric, counted from 0.
     """
     X = pt.as_tensor_variable(X)
     Y = pt.as_tensor_variable(Y)
@@ -810,6 +833,153 @@ def build_xgb_fit_graph(
             stage["gains"],
             stage["metric"],
         )
+
+    def fit_and_validate_one_round(
+        stage_weights,
+        stage_rank,
+        round_number,
+        raw,
+        raw_val,
+        best_metric,
+        best_round,
+        X_val,
+        Y_val,
+        early_stopping_rounds,
+        *inputs,
+    ):
+        """Fit one round, measure the metric of the validation rows, and decide whether the loop ends.
+
+        pytensor.scan calls this function once, with symbolic stand-ins for the
+        values of one round. It passes one row of each sequence first, then the
+        state after the previous round, and then the values that stay the same.
+
+        Parameters
+        ----------
+        stage_weights : float tensor of shape (K, n)
+            The row weights of every tree of this round.
+        stage_rank : int tensor of shape (K, 2**max_depth - 1, F)
+            The drawing orders of the features for every tree of this round.
+        round_number : int scalar tensor
+            The number of this round, counted from 0.
+        raw : float tensor of shape (n, K)
+            The raw predictions of the training rows before this round.
+        raw_val : float tensor of shape (v, K)
+            The raw predictions of the validation rows before this round.
+        best_metric : float scalar tensor
+            The best validation metric before this round. It is +inf before the
+            first round.
+        best_round : int scalar tensor
+            The round of the best metric, counted from 0.
+        X_val : float tensor of shape (v, F)
+            The validation rows.
+        Y_val : float tensor of shape (v, K)
+            The target matrix of the validation rows.
+        early_stopping_rounds : int scalar tensor
+            The patience P of the stopping rule.
+        *inputs : tensors
+            The remaining arguments of fit_one_round, in its order: X, Y, the
+            settings from n_node_features to min_child_weight, and the split
+            inputs.
+
+        Returns
+        -------
+        outputs : tuple of tensors
+            The first four entries are raw, raw_val, best_metric, and best_round
+            after this round, which scan passes to the next round. The other
+            entries are the features, the thresholds, the leaf values, and the
+            gains of the round's trees, the training metric, and the validation
+            metric.
+        condition : pytensor.scan.utils.until
+            The condition that ends the loop after this round when the stopping
+            rule says so.
+        """
+        raw, features, thresholds, leaf_values, gains, train_metric = fit_one_round(
+            stage_weights, stage_rank, raw, *inputs
+        )
+        # The prediction graph with a single round and a start of 0 gives this round's change of the raw predictions.
+        update_val, _ = build_xgb_predict_graph(
+            X_val,
+            pt.zeros((Y_val.shape[1],), dtype=pytensor.config.floatX),
+            features[None],
+            thresholds[None],
+            leaf_values[None],
+            loss,
+            max_depth,
+        )
+        raw_val = raw_val + update_val
+        validation_metric = evaluation_metric(Y_val, raw_val, loss)
+        best_metric, best_round, stop = better_than_the_best_loss(
+            best_metric,
+            best_round,
+            validation_metric,
+            round_number,
+            early_stopping_rounds,
+            0.0,
+        )
+        outputs = (
+            raw,
+            raw_val,
+            best_metric,
+            best_round,
+            features,
+            thresholds,
+            leaf_values,
+            gains,
+            train_metric,
+            validation_metric,
+        )
+        return outputs, until(stop)
+
+    if X_val is not None:
+        X_val = pt.as_tensor_variable(X_val)
+        Y_val = pt.as_tensor_variable(Y_val)
+        raw_val = (
+            pt.zeros((X_val.shape[0], Y_val.shape[1]), dtype=pytensor.config.floatX)
+            + init[None, :]
+        )
+        (
+            raw_by_round,
+            _,
+            _,
+            best_rounds,
+            features,
+            thresholds,
+            leaf_values,
+            gains,
+            train_metric,
+            validation_metric,
+        ) = pytensor.scan(
+            fit_and_validate_one_round,
+            sequences=[weights, ranks, pt.arange(weights.shape[0])],
+            outputs_info=[
+                raw,
+                raw_val,
+                pt.constant(np.inf, dtype=pytensor.config.floatX),
+                pt.constant(0, dtype="int64"),
+            ]
+            + [None] * 6,
+            non_sequences=[
+                X_val,
+                Y_val,
+                pt.as_tensor_variable(early_stopping_rounds),
+                X,
+                Y,
+                *settings,
+                *split_inputs,
+            ],
+            return_updates=False,
+        )
+        return {
+            "init": init,
+            "features": features,
+            "thresholds": thresholds,
+            "leaf_values": leaf_values,
+            "gains": gains,
+            "train_metric": train_metric,
+            "validation_metric": validation_metric,
+            "best_iteration": best_rounds[-1],
+            "raw": raw_by_round[-1],
+        }
 
     # outputs_info gives the first output its starting value, so scan feeds each step's raw predictions into the
     # next step. The other outputs are not fed back, which None marks.
