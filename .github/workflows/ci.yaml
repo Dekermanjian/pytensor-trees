@@ -33,15 +33,29 @@ jobs:
         run: uvx pre-commit run --all-files --show-diff-on-failure
 
   test:
-    name: Tests (Python ${{ matrix.python-version }})
+    name: Tests (Python ${{ matrix.python-version }}, ${{ matrix.part.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13"]
+        python-version: ["3.13", "3.14"]
+        part:
+          - name: hist
+            files: tests/test_hist*.py tests/test_categorical.py tests/test_gpboost*.py
+          - name: xgb
+            files: tests/test_xgb*.py
+          - name: other
+            files: >-
+              tests
+              --ignore-glob='tests/test_hist*.py'
+              --ignore-glob='tests/test_categorical.py'
+              --ignore-glob='tests/test_gpboost*.py'
+              --ignore-glob='tests/test_xgb*.py'
     env:
       UV_PYTHON: ${{ matrix.python-version }}
+      NUMBA_CPU_NAME: x86-64-v3
+      NUMBA_CPU_FEATURES: "+avx2,+fma"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -50,12 +64,20 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.0
       - name: Install the package and the dev dependencies from the lockfile
         run: uv sync --locked
-      - name: Cache PyTensor's compiled code
-        uses: actions/cache@v6
+      - name: Restore PyTensor's compiled code
+        id: compiled
+        uses: actions/cache/restore@v6
         with:
           path: ~/.pytensor
-          key: pytensor-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('src/**', 'tests/**') }}
+          key: pytensor-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-${{ matrix.part.name }}-${{ hashFiles('src/**', 'tests/**') }}
           restore-keys: |
-            pytensor-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-
+            pytensor-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-${{ matrix.part.name }}-
       - name: Run the tests
-        run: uv run --locked pytest -n auto --dist loadfile
+        timeout-minutes: 25
+        run: uv run --locked pytest ${{ matrix.part.files }} -n auto --dist loadfile
+      - name: Save PyTensor's compiled code
+        if: always() && steps.compiled.outcome == 'success' && steps.compiled.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.pytensor
+          key: ${{ steps.compiled.outputs.cache-primary-key }}

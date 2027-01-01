@@ -4,7 +4,7 @@ pytensor-trees provides tree-based machine learning models built with [PyTensor]
 
 ## Installation
 
-The package needs Python 3.12 or later. It is not published on the Python Package Index (PyPI) yet, so you install it from a clone of this repository with [uv](https://docs.astral.sh/uv/).
+The package needs Python 3.13 or later. It is not published on the Python Package Index (PyPI) yet, so you install it from a clone of this repository with [uv](https://docs.astral.sh/uv/).
 
 ```bash
 git clone <repository-url>
