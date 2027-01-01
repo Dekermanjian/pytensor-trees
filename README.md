@@ -45,6 +45,40 @@ The regressors use squared error, and the boosting classifiers use log loss. The
 
 The histogram gradient boosting estimators and `GPBoostRegressor` also support monotonic constraints, which make predictions only rise or only fall with a feature, and interaction constraints, which limit the features that may be combined.
 
+### Categorical features
+
+A categorical feature holds labels whose order means nothing, such as a city or a product type. The histogram gradient boosting estimators, `GPBoostRegressor`, `XGBRegressor`, and `XGBClassifier` can use such features directly. List them in `categorical_features`, either by their column numbers or with one boolean per column.
+
+```python
+from pytensor_trees import HistGradientBoostingRegressor
+
+# Columns 0 and 2 hold the city and the building type of each home as strings. The other columns hold numbers.
+model = HistGradientBoostingRegressor(categorical_features=[0, 2])
+model.fit(X_train, y_train)
+predictions = model.predict(X_test)
+print(model.categories_[0])  # These are the cities that the model has seen.
+```
+
+The categories may be strings or numbers. To mix strings and numbers, pass a table, a list of rows, or a NumPy array with `dtype=object`. A split sends a set of categories to one side and all other categories to the other side, so the model never treats the labels as ordered numbers.
+
+A feature can have at most `max_bins` categories. The other rules depend on the estimator.
+
+The histogram gradient boosting estimators and `GPBoostRegressor` follow scikit-learn:
+
+- A category needs about 10 rows in a node before a split can single it out. Smaller categories stay together with the larger part of the categories.
+- A category that the training data does not have, such as a new city, follows the side with more training rows.
+- A categorical feature cannot have a monotonic constraint.
+
+`XGBRegressor` and `XGBClassifier` follow XGBoost's histogram method:
+
+- They need the binned split search, so set `max_bins` as well, for example `XGBRegressor(max_bins=256, categorical_features=[0, 2])`.
+- A feature with fewer than `max_cat_to_onehot` categories, which is 4 by default, is split by separating one category from the others.
+- For any other feature, one side of a split must receive fewer than `max_cat_threshold` categories, which is 64 by default.
+- There is no smallest number of rows for a category. With many small categories, a smaller `max_cat_threshold`, a larger `reg_lambda`, or a larger `min_child_weight` limits overfitting.
+- A category that the training data does not have goes to the left side of the split.
+
+For `GPBoostRegressor`, a label with many categories and few rows in each, such as a store or a patient, usually belongs in `groups` instead.
+
 ### Grouped data
 
 `GPBoostRegressor` is for data whose rows come in groups, such as several measurements of each patient, store, or customer. It combines boosted trees, which learn from the features, with an estimated effect for each group.
@@ -97,7 +131,8 @@ The settings and the stopping rule of each estimator follow the library that it 
 
 ## Current limits
 
-- Missing values, infinite values, and categorical features are not supported. `fit` and the prediction methods raise an error when the data contains missing or infinite values, or text where numbers are needed.
+- Missing values and infinite values are not supported. `fit` and the prediction methods raise an error when the data contains them, or when it contains text where numbers are needed.
+- The decision trees, the random forests, and the classic gradient boosting estimators do not support categorical features. They need numbers in every column.
 - Early stopping always uses the loss of the model or its default metric, and other metrics are not supported.
 - `GPBoostRegressor` supports one grouping variable and targets with normally distributed noise.
 
@@ -117,7 +152,7 @@ The finished steps come first, and the open steps follow in the order in which t
 - [x] **Boosting with group effects** works for one grouping variable.
 - [x] **Input checks** give clear errors for invalid data in every estimator.
 - [x] **Early stopping** ends training when the loss on held-out rows stops improving, in every boosting estimator.
-- [ ] **Categorical features** will be supported without encoding them as ordered numbers.
+- [x] **Categorical features** work in the histogram gradient boosting estimators, in `GPBoostRegressor`, and in the extreme gradient boosting estimators.
 - [ ] **Missing feature values** will be handled by the trees.
 - [ ] **Tree uncertainty** will be included in the standard deviations that `GPBoostRegressor` returns.
 - [ ] **Random slopes for GPBoost** will let the effect of a feature differ between groups.

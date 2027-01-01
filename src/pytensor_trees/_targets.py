@@ -13,6 +13,8 @@ of Y.
 import numpy as np
 import pytensor
 
+from ._labels import unique_labels
+
 
 def encode_targets(y, task):
     """Turn a target vector into a 2-D target matrix.
@@ -39,8 +41,8 @@ def encode_targets(y, task):
         Y = y.astype(pytensor.config.floatX).reshape(-1, 1)
         classes = None
     elif task == "classification":
-        # np.unique sorts the labels, which matches the order of scikit-learn's classes_.
-        classes, codes = np.unique(y, return_inverse=True)
+        # The classes are sorted, which matches the order of scikit-learn's classes_.
+        classes, codes = unique_labels(y)
         Y = np.eye(len(classes), dtype=pytensor.config.floatX)[codes]
     else:
         raise ValueError(

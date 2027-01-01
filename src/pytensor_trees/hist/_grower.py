@@ -30,9 +30,13 @@ the interaction groups that still apply to it, and its children keep only the gr
 Without constraints, every bound is infinite and one group holds every feature, so the trees are the same as without
 these rules.
 
+With categorical features, every slot also carries the set of categories that its best split would send to the left
+child. The rows of a categorical split are divided by this set instead of by a threshold. Without categorical features,
+the graph leaves this out, so it does no extra work.
+
 In the shapes in the docstrings, n is the number of rows, F is the number of features, M is the number of bins per
-feature, L is max_leaf_nodes, N = 2 * L - 1 is the number of node slots of a tree, and G is the number of interaction
-groups.
+feature, L is max_leaf_nodes, N = 2 * L - 1 is the number of node slots of a tree, G is the number of interaction
+groups, and Q is the largest number of categories of any feature.
 """
 
 import numpy as np
@@ -78,6 +82,8 @@ def grow_one_split(
     max_depth,
     monotonic_cst,
     interaction_groups,
+    candidate_left_categories=None,
+    n_categories=None,
 ):
     """Split the leaf with the largest gain, and find the best splits of its two children.
 
@@ -111,6 +117,10 @@ def grow_one_split(
     bounds to both children. Both children keep the parent's interaction
     groups that contain the split feature, and they may split only on the
     features of those groups.
+
+    With categorical features, a split on such a feature sends the rows of a
+    set of categories to the left child. candidate_left_categories holds the
+    set that belongs to every leaf's best split.
 
     Parameters
     ----------
@@ -174,13 +184,24 @@ def grow_one_split(
         decreasing, and 0 for none.
     interaction_groups : bool tensor of shape (G, F)
         True where interaction group g holds feature f.
+    candidate_left_categories : bool tensor of shape (N, Q) or None, default None
+        True where category q goes to the left child of slot s's best split.
+        It is needed only with n_categories.
+    n_categories : int tensor of shape (F,) or None, default None
+        The number of categories of each categorical feature, and 0 for each
+        numerical feature. None means that every feature is numerical.
 
     Returns
     -------
     state : tuple
         The arrays from rows to active_groups after the step, in the order of
-        the parameters, followed by an until condition that stops the scan
-        when no leaf can split any more.
+        the parameters. With n_categories, three more arrays follow:
+        candidate_left_categories after the step, the slot of the parent, and
+        the set of categories that the step sent to the left child, with the
+        shape (Q,). The set is empty when the step split on a numerical
+        feature or did not split.
+    condition : pytensor.scan.utils.until
+        The condition that stops the scan when no leaf can split any more.
     """
     # The leaf with the largest gain is split, as long as its gain is above 0.
     parent = pt.argmax(candidate_gain)
@@ -196,7 +217,23 @@ def grow_one_split(
     first, last = start[parent], stop[parent]
     block = rows[first:last]
     n_block = last - first
-    goes_right = pt.gt(X_binned[block, feature], split_bin).astype("int64")
+    if n_categories is None:
+        goes_right = pt.gt(X_binned[block, feature], split_bin).astype("int64")
+    else:
+        # Entry b of bin_goes_right says where the rows of bin b go. For a categorical feature, bin q is category q, and
+        # the set of the parent's best split replaces the comparison with the split bin.
+        left_categories = candidate_left_categories[parent]
+        n_positions = left_categories.shape[0]
+        bin_goes_right = pt.gt(pt.arange(valid_gap.shape[0]), split_bin)
+        bin_goes_right = pt.set_subtensor(
+            bin_goes_right[:n_positions],
+            pt.switch(
+                pt.gt(n_categories[feature], 0),
+                ~left_categories,
+                bin_goes_right[:n_positions],
+            ),
+        )
+        goes_right = bin_goes_right[X_binned[block, feature]].astype("int64")
     n_left = n_block - pt.sum(goes_right)
 
     # Each row that goes left moves to the next free position at the front of the block, and each row that goes
@@ -285,6 +322,7 @@ def grow_one_split(
         upper_bound=child_upper,
         monotonic_cst=monotonic_cst,
         allowed_features=pt.stack([child_allowed, child_allowed]),
+        n_categories=n_categories,
     )
     child_depth = depths[parent] + 1
     # A child may split only when its parent split and it lies above max_depth.
@@ -321,6 +359,11 @@ def grow_one_split(
         bounds,
         active_groups,
     )
+    if n_categories is not None:
+        candidate_left_categories = pt.set_subtensor(
+            candidate_left_categories[new], children["left_categories"]
+        )
+        state += (candidate_left_categories, parent, left_categories & do_split)
     # The scan stops after this step when no leaf can split any more.
     return state, until(~pt.any(pt.gt(candidate_gain, 0)))
 
@@ -410,6 +453,7 @@ def build_hist_tree_graph(
     monotonic_cst=None,
     interaction_groups=None,
     return_bounds=False,
+    n_categories=None,
 ):
     """Build the symbolic graph that grows one tree leaf by leaf, fitted to one column of the gradient.
 
@@ -459,6 +503,12 @@ def build_hist_tree_graph(
         constraints put on each slot. Reading them after the growth loop
         makes scan keep a history of the bounds and copy it at every step,
         so the histogram gradient boosting estimators leave this off.
+    n_categories : int tensor of shape (F,) or None, default None
+        The number of categories of each categorical feature, and 0 for each
+        numerical feature, from category_counts. The bin of a categorical
+        value must be its code, and the feature's column of bin_thresholds
+        must hold only +inf. At least one feature must be categorical. None
+        means that every feature is numerical.
 
     Returns
     -------
@@ -475,7 +525,14 @@ def build_hist_tree_graph(
         inside its leaf's bounds keeps every monotonic constraint, because
         each split on a constrained feature puts the midpoint of its two
         children's values between the bounds of the two sides. The entries
-        of unused slots are not defined.
+        of unused slots are not defined. With n_categories, "left_categories"
+        has shape (N, Q + 1). Entry [s, q] is True where slot s splits on a
+        categorical feature and sends category q to its left child. The last
+        column stands for a category that the training data does not have.
+        As in scikit-learn, such a category goes to the child with more
+        training rows, and to the right child when both have the same number.
+        "bins" is -1 for a split on a categorical feature, and "thresholds"
+        is +inf.
     """
     X_binned = pt.as_tensor_variable(X_binned)
     gradient = pt.as_tensor_variable(gradient)
@@ -513,6 +570,7 @@ def build_hist_tree_graph(
         monotonic_cst=monotonic_cst,
         # The root may split on every feature of every group.
         allowed_features=pt.any(interaction_groups, axis=0)[None, :],
+        n_categories=n_categories,
     )
     no_split = pt.full((n_slots,), -1, dtype="int64")
     initial_state = [
@@ -560,22 +618,51 @@ def build_hist_tree_graph(
             pt.ge(root["count"][0], 0),
         ),
     ]
+    n_states = len(initial_state)
+    inputs = [
+        X_binned,
+        GH,
+        valid_gap,
+        rank,
+        n_features_per_split,
+        l2_regularization,
+        min_samples_leaf,
+        max_depth,
+        monotonic_cst,
+        interaction_groups,
+    ]
+    if n_categories is None:
+        step, outputs_info = grow_one_split, initial_state
+    else:
+        n_categories = pt.as_tensor_variable(n_categories)
+
+        def step(number, *arguments):
+            """Pass scan's arguments to grow_one_split, which takes the arrays of the categorical features last."""
+            return grow_one_split(
+                number,
+                *arguments[:n_states],
+                *arguments[n_states + 1 : -1],
+                candidate_left_categories=arguments[n_states],
+                n_categories=arguments[-1],
+            )
+
+        # candidate_left_categories is built like hist, and no output reads it after the scan, so scan updates it in
+        # place. Each step returns the set of its own split instead, which the code below puts into the parent's slot.
+        outputs_info = [
+            *initial_state,
+            pt.set_subtensor(
+                pt.empty((n_slots, pt.max(n_categories)), dtype="bool")[0],
+                root["left_categories"][0],
+            ),
+            None,
+            None,
+        ]
+        inputs.append(n_categories)
     history = pytensor.scan(
-        grow_one_split,
+        step,
         sequences=[pt.arange(max_leaf_nodes - 1)],
-        outputs_info=initial_state,
-        non_sequences=[
-            X_binned,
-            GH,
-            valid_gap,
-            rank,
-            n_features_per_split,
-            l2_regularization,
-            min_samples_leaf,
-            max_depth,
-            monotonic_cst,
-            interaction_groups,
-        ],
+        outputs_info=outputs_info,
+        non_sequences=inputs,
         return_updates=False,
     )
     # scan stacks the state after every step, and the tree is the state after the last step.
@@ -606,4 +693,17 @@ def build_hist_tree_graph(
     if return_bounds:
         # The bounds are state 14 of the growth loop, after the histograms.
         graph["bounds"] = history[14][-1]
+    if n_categories is not None:
+        parents, sets = history[n_states + 1], history[n_states + 2]
+        left_categories = pt.set_subtensor(
+            pt.zeros((n_slots, sets.shape[1]), dtype="bool")[parents], sets
+        )
+        # A leaf has the feature -1 and the left child -1. Slot 0 stands in for both, and is_split hides the result.
+        splits_categories = is_split & pt.gt(n_categories[pt.maximum(features, 0)], 0)
+        left = pt.maximum(left_children, 0)
+        unknown_goes_left = splits_categories & pt.gt(counts[left], counts[left + 1])
+        graph["left_categories"] = pt.concatenate(
+            [left_categories, unknown_goes_left[:, None]], axis=1
+        )
+        graph["bins"] = pt.switch(splits_categories, -1, bins)
     return graph

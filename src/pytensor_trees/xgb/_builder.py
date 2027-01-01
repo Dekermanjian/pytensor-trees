@@ -16,13 +16,19 @@ of nodes on a level. The binned split search uses the decision tree's histograms
 node. Only the score of a split is new, and one function scores the candidates of both searches. Afterwards, splits
 whose gain is below the setting gamma are pruned from the bottom up, as XGBoost's exact method does.
 
+The binned split search also supports categorical features, whose values have no order. Each category then has a bin of
+its own. As in XGBoost, a feature with fewer than max_cat_to_onehot categories is split by moving one category to the
+right child. For any other feature, each node sorts the categories by the leaf value that each would get on its own, and
+moves the first categories of that order to the right child. The setting max_cat_threshold limits these candidates. XGBoost's exact method does not support categorical features, and neither
+does the exact split search here.
+
 For early stopping, the fitting graph also takes validation rows, which no tree is fitted to. The loop over the rounds
 then carries their raw predictions as well, measures their evaluation metric after every round, and ends when the rule
 of the module _early_stopping says that the metric has stopped improving.
 
 In the shapes in the docstrings, S is the number of rounds, K is the number of trees per round, n is the number of
 rows, F is the number of features, D is max_depth, M is the number of bins per feature, and v is the number of
-validation rows.
+validation rows. E is the number of categorical features, and Q is the largest number of categories of any feature.
 """
 
 import numpy as np
@@ -34,8 +40,10 @@ from .._early_stopping import better_than_the_best_loss
 from ..boosting._builder import build_boosting_predict_graph
 from ..boosting._losses import initial_raw_prediction
 from ..forest._builder import weighted_membership
+from ..hist._splitter import candidate_categories
 from ..tree._builder import route_to_children
 from ..tree._splitter import (
+    bin_statistics,
     binned_left_right_statistics,
     block_maxima,
     grouped_left_right_statistics,
@@ -217,6 +225,121 @@ def split_gains(
     return gain
 
 
+def category_splits(
+    hist, n_categories, max_cat_to_onehot, max_cat_threshold, reg_lambda, reg_alpha
+):
+    """List the candidate splits of every categorical feature, as XGBoost's histogram method does.
+
+    Every candidate sends a set of categories to the right child and all
+    other categories to the left child. For a feature with fewer than
+    max_cat_to_onehot categories, candidate q sends category q alone to the
+    right. For any other feature, each node sorts the categories by their own
+    leaf values from leaf_weights, and candidate q sends the first q + 1
+    categories of that order to the right. A category without rows in the
+    node has the leaf value 0. One of the two sets must have fewer than
+    max_cat_threshold categories, which rules out candidates only when the
+    feature has more categories than that.
+
+    Candidates that differ only in categories without rows in the node have
+    the same gain, and choose_splits keeps the first of them, which sends the
+    fewest categories to the right. XGBoost does the same, except that it
+    scans the candidates with a small left set from the other end, and that
+    rounding can decide where a category whose gradients add up to 0 is
+    sorted. The two libraries can then send a category without rows in the
+    node to different children, which changes no prediction of a training
+    row.
+
+    Parameters
+    ----------
+    hist : float tensor of shape (K, E, Q, 3)
+        For each node, categorical feature, and category, the number of rows
+        and the sums of g and h.
+    n_categories : int tensor of shape (E,)
+        The number of categories of each categorical feature.
+    max_cat_to_onehot, max_cat_threshold : int or int scalar tensors
+        The two limits, each at least 1.
+    reg_lambda, reg_alpha : float or float scalar tensors
+        The settings of the estimator.
+
+    Returns
+    -------
+    splits : dict
+        "category" and "first" have shape (K, E, Q) and hold the sets in the
+        form of candidate_categories. The set of candidate q holds the
+        entries of "category" at the positions from "first" to q. "right" has
+        shape (K, E, Q, 3) and holds the number of rows and the sums of g and
+        h of the right child. "valid" has shape (1, E, Q), because it is the
+        same for every node, and it is True for the positions that hold a
+        candidate.
+    """
+    hist = pt.as_tensor_variable(hist)
+    n_categories = pt.as_tensor_variable(n_categories)[None, :, None]
+    node = pt.arange(hist.shape[0])[:, None, None]
+    column = pt.arange(hist.shape[1])[None, :, None]
+    position = pt.arange(hist.shape[2])[None, None, :]
+
+    # XGBoost compares these leaf values as 32-bit floats, and it does not apply min_child_weight to them. A merge sort
+    # keeps categories with equal values in the order of their codes. Codes that the feature does not have come last.
+    exists = pt.lt(position, n_categories)
+    value = leaf_weights(hist[..., 1], hist[..., 2], reg_lambda, reg_alpha, 0)
+    order = pt.argsort(
+        pt.switch(exists, value.astype("float32"), np.inf), axis=-1, kind="mergesort"
+    )
+    single = pt.lt(n_categories, max_cat_to_onehot)
+    added = pt.cumsum(hist[node, column, order], axis=2)
+
+    # XGBoost scans up to max_cat_threshold positions from each end of the order. The right child then receives fewer
+    # than that many categories in the first scan, and the left child in the second one.
+    reach = pt.minimum(n_categories, max_cat_threshold)
+    near_an_end = pt.lt(position, reach - 1) | pt.ge(position, n_categories - reach)
+    in_order = pt.lt(position, n_categories - 1) & near_an_end
+    return {
+        "category": pt.switch(single, position, order),
+        "first": pt.switch(single, position, pt.zeros_like(order)),
+        "right": pt.switch(single[..., None], hist, added),
+        "valid": pt.switch(single, exists, in_order),
+    }
+
+
+def left_category_sets(splits, position, feature, n_categories):
+    """Return the categories that each node sends to its left child.
+
+    Parameters
+    ----------
+    splits : dict
+        The output of category_splits.
+    position : int tensor of shape (K,)
+        The position of each node's chosen candidate, from choose_splits.
+    feature : int tensor of shape (K,)
+        The split feature of each node, or -1.
+    n_categories : int tensor of shape (F,)
+        The number of categories of each categorical feature, and 0 for each
+        numerical feature.
+
+    Returns
+    -------
+    left_categories : bool tensor of shape (K, Q + 1)
+        True where node k splits on a categorical feature and sends category
+        q to its left child. The last column stands for a category that the
+        training data does not have. As in XGBoost, such a category goes to
+        the left child.
+    """
+    # The number of categories of each node's split feature, or 0 for a numerical feature or a node without a split.
+    n_codes = pt.switch(pt.ge(feature, 0), n_categories[pt.maximum(feature, 0)], 0)
+    splits_categories = pt.gt(n_codes, 0)
+    # Entry f of columns is the position of feature f among the categorical features. The position 0 stands in for the
+    # nodes that do not split on one, and n_codes empties their sets.
+    columns = pt.cumsum(pt.gt(n_categories, 0).astype("int64")) - 1
+    goes_right = candidate_categories(
+        splits,
+        pt.switch(splits_categories, columns[pt.maximum(feature, 0)], 0),
+        pt.switch(splits_categories, position, 0),
+    )
+    codes = pt.arange(goes_right.shape[1])[None, :]
+    goes_left = pt.lt(codes, n_codes[:, None]) & ~goes_right
+    return pt.concatenate([goes_left, splits_categories[:, None]], axis=1)
+
+
 def restrict_to_sampled_features(gain, rank, n_node_features):
     """Keep the gains of the features that each node sampled, and rule out every other feature.
 
@@ -395,7 +518,11 @@ def build_xgb_tree_graph(
     split_inputs : tuple
         For the exact split search, the tuple (order,) with the order from
         sort_features. For the binned split search, the tuple
-        (X_binned, bin_edges) from bin_features and compute_bin_edges.
+        (X_binned, bin_edges) from bin_features and compute_bin_edges. With
+        categorical features, the binned split search takes the tuple
+        (X_binned, bin_edges, max_cat_to_onehot, max_cat_threshold,
+        n_categories). n_categories comes from category_counts, and the bin
+        of a categorical value must be its code.
 
     Returns
     -------
@@ -404,13 +531,17 @@ def build_xgb_tree_graph(
         and describe the pruned tree. "leaf_values" has shape (2**max_depth,)
         and already includes the learning rate, as in XGBoost. "leaf" holds
         each row's leaf in the pruned tree, and "update" holds the value of
-        that leaf, both with shape (n,). "levels" is a list with one
+        that leaf, both with shape (n,). With categorical features,
+        "left_categories" has shape (2**max_depth - 1, Q + 1) and holds the
+        sets of left_category_sets for the pruned tree, and the threshold of
+        a split on a categorical feature is +inf. "levels" is a list with one
         dictionary per level, which holds that level's intermediate variables
         before pruning, under the keys "node", "member", "sum_left",
         "sum_right", "node_sums", "gain", "sampled", "can_split",
         "feature_gain", "feature_position", "position", "feature",
         "has_split", "best_gain", "threshold", and "child". The exact split
-        search adds "grouped", "node_at", "starts", and "ends".
+        search adds "grouped", "node_at", "starts", and "ends", and
+        categorical features add "left_categories".
     """
     X = pt.as_tensor_variable(X)
     gradient = pt.as_tensor_variable(gradient)
@@ -422,17 +553,27 @@ def build_xgb_tree_graph(
     # statistics functions add up G and H on both sides of every split.
     GH = pt.stack([gradient, hessian], axis=1)  # The shape is (n, 2).
     exact = len(split_inputs) == 1
+    n_categories = None
     if exact:
         # Every row starts in the root, so the root's grouped order is the sorted order.
         (grouped,) = split_inputs
         grouped = pt.as_tensor_variable(grouped)
     else:
-        X_binned, bin_edges = split_inputs
+        X_binned, bin_edges, *categorical = split_inputs
         bin_gap = valid_split_gaps(bin_edges)
+        if categorical:
+            # The order of the categories means nothing, so no gap between their bins is a candidate.
+            max_cat_to_onehot, max_cat_threshold, n_categories = categorical
+            n_categories = pt.as_tensor_variable(n_categories)
+            is_categorical = pt.gt(n_categories, 0)
+            categorical_features = pt.nonzero(is_categorical)[0]
+            n_positions = pt.max(n_categories)
+            bin_gap = bin_gap & ~is_categorical[None, :]
 
     node = pt.zeros((X.shape[0],), dtype="int64")  # Every row starts in the root.
     can_split = pt.ones((1,), dtype="bool")  # The root may always split.
     level_features, level_thresholds, level_gains, levels = [], [], [], []
+    level_left_categories = []
 
     for depth in range(max_depth):
         start, n_nodes = 2**depth - 1, 2**depth
@@ -474,6 +615,38 @@ def build_xgb_tree_graph(
             reg_alpha,
             min_child_weight,
         )
+        if n_categories is not None:
+            # These are the histograms behind the statistics above. PyTensor merges the two identical computations.
+            counts, sums = bin_statistics(
+                X_binned, node, weight, GH, bin_edges.shape[0], n_nodes
+            )
+            hist = pt.concatenate([counts[..., None], sums], axis=-1)
+            hist = hist[:n_positions][:, categorical_features]  # (Q, E, K, 3)
+            splits = category_splits(
+                hist.transpose(2, 1, 0, 3),
+                n_categories[categorical_features],
+                max_cat_to_onehot,
+                max_cat_threshold,
+                reg_lambda,
+                reg_alpha,
+            )
+            right = splits["right"].transpose(2, 1, 0, 3)
+            left = pt.sum(hist, axis=0)[None] - right
+            category_gains = split_gains(
+                left[..., 0],
+                left[..., 1:],
+                right[..., 0],
+                right[..., 1:],
+                node_sums,
+                splits["valid"].transpose(2, 1, 0),
+                reg_lambda,
+                reg_alpha,
+                min_child_weight,
+            )
+            # The gain of candidate q takes the place of bin q.
+            all_gains = pt.set_subtensor(
+                all_gains[:n_positions, categorical_features], category_gains
+            )
         gain, sampled = restrict_to_sampled_features(
             all_gains, candidate_rank, n_node_features
         )
@@ -489,7 +662,18 @@ def build_xgb_tree_graph(
         threshold = split_thresholds(
             X, cut_values, member, position, feature, has_split
         )
-        child = route_to_children(X, node, feature, threshold)
+        left_categories = None
+        if n_categories is not None:
+            left_categories = left_category_sets(
+                splits, position, feature, n_categories
+            )
+            # The last column is True exactly for the nodes that split on a categorical feature.
+            threshold = pt.switch(left_categories[:, -1], np.inf, threshold)
+            level["left_categories"] = left_categories
+            level_left_categories.append(left_categories)
+        child = route_to_children(
+            X, node, feature, threshold, left_categories, n_categories
+        )
 
         level.update(
             node=node,
@@ -527,6 +711,10 @@ def build_xgb_tree_graph(
     features = pt.concatenate(level_features)
     thresholds = pt.concatenate(level_thresholds)
     gains = pt.concatenate(level_gains)
+    if n_categories is not None:
+        # A pruned node is a leaf, so its set is emptied.
+        left_categories = pt.concatenate(level_left_categories)
+        left_categories = left_categories & pt.ge(features, 0)[:, None]
 
     # Pruning can turn splits into leaves, so the rows are sent down the pruned tree to find their leaves.
     leaf = pt.zeros((X.shape[0],), dtype="int64")
@@ -537,6 +725,8 @@ def build_xgb_tree_graph(
             leaf,
             features[start : start + n_nodes],
             thresholds[start : start + n_nodes],
+            None if n_categories is None else left_categories[start : start + n_nodes],
+            n_categories,
         )
     # The sums G and H of the rows of each leaf, with shape (2**D, 2).
     totals = weighted_membership(leaf, 2**max_depth, weight).T @ GH
@@ -553,6 +743,8 @@ def build_xgb_tree_graph(
         "update": leaf_values[leaf],
         "levels": levels,
     }
+    if n_categories is not None:
+        graph["left_categories"] = left_categories
     return graph
 
 
@@ -595,7 +787,8 @@ def build_xgb_stage_graph(
     max_depth : int
         The depth of every tree.
     split_inputs : tuple
-        The sort or the bins, as in build_xgb_tree_graph.
+        The sort, or the bins and the inputs of the categorical features, as
+        in build_xgb_tree_graph.
 
     Returns
     -------
@@ -605,7 +798,9 @@ def build_xgb_stage_graph(
         (K, 2**max_depth - 1), and "leaf_values" has shape (K, 2**max_depth),
         so row k describes the tree for column k. "metric" is the evaluation
         metric of the training rows after the round. "gradient" and "hessian"
-        are the outputs of gradient_and_hessian before the round.
+        are the outputs of gradient_and_hessian before the round. With
+        categorical features, "left_categories" has shape
+        (K, 2**max_depth - 1, Q + 1).
     """
     X = pt.as_tensor_variable(X)
     Y = pt.as_tensor_variable(Y)
@@ -625,6 +820,8 @@ def build_xgb_stage_graph(
     ]
 
     gradient, hessian = gradient_and_hessian(Y, raw, loss)
+    # Only the binned split search with categorical features takes more than the bins and their edges.
+    has_categories = len(split_inputs) > 2
 
     def fit_one_tree(
         tree_gradient,
@@ -656,17 +853,20 @@ def build_xgb_stage_graph(
             max_depth,
             split_inputs,
         )
-        return (
+        outputs = [
             tree["features"],
             tree["thresholds"],
             tree["leaf_values"],
             tree["gains"],
             tree["update"],
-        )
+        ]
+        if has_categories:
+            outputs.append(tree["left_categories"])
+        return outputs
 
     # Column k of the gradient and of the second derivative, and row k of stage_weights and stage_rank, belong to
     # tree k, so the transposed gradient and second derivative supply one column per step.
-    features, thresholds, leaf_values, gains, update = pytensor.scan(
+    features, thresholds, leaf_values, gains, update, *categorical = pytensor.scan(
         fit_one_tree,
         sequences=[gradient.T, hessian.T, stage_weights, stage_rank],
         non_sequences=[X, *settings, *split_inputs],
@@ -685,6 +885,8 @@ def build_xgb_stage_graph(
         "gradient": gradient,
         "hessian": hessian,
     }
+    if has_categories:
+        graph["left_categories"] = categorical[0]
     return graph
 
 
@@ -706,6 +908,9 @@ def build_xgb_fit_graph(
     X_val=None,
     Y_val=None,
     early_stopping_rounds=None,
+    max_cat_to_onehot=None,
+    max_cat_threshold=None,
+    n_categories=None,
 ):
     """Build the symbolic graph that fits every round of an XGBoost-style model.
 
@@ -742,6 +947,15 @@ def build_xgb_fit_graph(
         encode_validation_targets.
     early_stopping_rounds : int or int scalar tensor, optional
         The patience P of the stopping rule.
+    max_cat_to_onehot, max_cat_threshold : int or int scalar tensors, optional
+        The settings of the categorical features, as in category_splits. They
+        must be given when n_categories is given.
+    n_categories : int tensor of shape (F,), optional
+        The number of categories of each categorical feature, and 0 for each
+        numerical feature, from category_counts. At least one feature must be
+        categorical, and X_binned and bin_edges must be given as well. X and
+        X_val then hold the codes from check_features. Without it, every
+        feature is numerical.
 
     Returns
     -------
@@ -758,6 +972,8 @@ def build_xgb_fit_graph(
         before the loop ended, "validation_metric" holds the evaluation
         metric of the validation rows after every round, with shape (S,), and
         "best_iteration" is the round with the best metric, counted from 0.
+        With n_categories, "left_categories" is a bool tensor of shape
+        (S, K, 2**max_depth - 1, Q + 1) with the sets of build_xgb_tree_graph.
     """
     X = pt.as_tensor_variable(X)
     Y = pt.as_tensor_variable(Y)
@@ -793,6 +1009,12 @@ def build_xgb_fit_graph(
             pt.as_tensor_variable(X_binned),
             pt.as_tensor_variable(bin_edges),
         ]
+    has_categories = n_categories is not None
+    if has_categories:
+        split_inputs += [
+            pt.as_tensor_variable(value)
+            for value in (max_cat_to_onehot, max_cat_threshold, n_categories)
+        ]
 
     def fit_one_round(
         stage_weights,
@@ -825,14 +1047,17 @@ def build_xgb_fit_graph(
             max_depth,
             split_inputs,
         )
-        return (
+        outputs = [
             stage["raw"],
             stage["features"],
             stage["thresholds"],
             stage["leaf_values"],
             stage["gains"],
             stage["metric"],
-        )
+        ]
+        if has_categories:
+            outputs.append(stage["left_categories"])
+        return outputs
 
     def fit_and_validate_one_round(
         stage_weights,
@@ -887,14 +1112,14 @@ def build_xgb_fit_graph(
             The first four entries are raw, raw_val, best_metric, and best_round
             after this round, which scan passes to the next round. The other
             entries are the features, the thresholds, the leaf values, and the
-            gains of the round's trees, the training metric, and the validation
-            metric.
+            gains of the round's trees, the training metric, the validation
+            metric, and, with categorical features, the sets of categories.
         condition : pytensor.scan.utils.until
             The condition that ends the loop after this round when the stopping
             rule says so.
         """
-        raw, features, thresholds, leaf_values, gains, train_metric = fit_one_round(
-            stage_weights, stage_rank, raw, *inputs
+        raw, features, thresholds, leaf_values, gains, train_metric, *categorical = (
+            fit_one_round(stage_weights, stage_rank, raw, *inputs)
         )
         # The prediction graph with a single round and a start of 0 gives this round's change of the raw predictions.
         update_val, _ = build_xgb_predict_graph(
@@ -905,6 +1130,9 @@ def build_xgb_fit_graph(
             leaf_values[None],
             loss,
             max_depth,
+            categorical[0][None] if has_categories else None,
+            # The numbers of categories are the last of the split inputs.
+            inputs[-1] if has_categories else None,
         )
         raw_val = raw_val + update_val
         validation_metric = evaluation_metric(Y_val, raw_val, loss)
@@ -927,6 +1155,7 @@ def build_xgb_fit_graph(
             gains,
             train_metric,
             validation_metric,
+            *categorical,
         )
         return outputs, until(stop)
 
@@ -948,6 +1177,7 @@ def build_xgb_fit_graph(
             gains,
             train_metric,
             validation_metric,
+            *categorical,
         ) = pytensor.scan(
             fit_and_validate_one_round,
             sequences=[weights, ranks, pt.arange(weights.shape[0])],
@@ -957,7 +1187,7 @@ def build_xgb_fit_graph(
                 pt.constant(np.inf, dtype=pytensor.config.floatX),
                 pt.constant(0, dtype="int64"),
             ]
-            + [None] * 6,
+            + [None] * (6 + has_categories),
             non_sequences=[
                 X_val,
                 Y_val,
@@ -969,7 +1199,7 @@ def build_xgb_fit_graph(
             ],
             return_updates=False,
         )
-        return {
+        graph = {
             "init": init,
             "features": features,
             "thresholds": thresholds,
@@ -980,17 +1210,26 @@ def build_xgb_fit_graph(
             "best_iteration": best_rounds[-1],
             "raw": raw_by_round[-1],
         }
+        if has_categories:
+            graph["left_categories"] = categorical[0]
+        return graph
 
     # outputs_info gives the first output its starting value, so scan feeds each step's raw predictions into the
     # next step. The other outputs are not fed back, which None marks.
-    raw_by_round, features, thresholds, leaf_values, gains, train_metric = (
-        pytensor.scan(
-            fit_one_round,
-            sequences=[weights, ranks],
-            outputs_info=[raw, None, None, None, None, None],
-            non_sequences=[X, Y, *settings, *split_inputs],
-            return_updates=False,
-        )
+    (
+        raw_by_round,
+        features,
+        thresholds,
+        leaf_values,
+        gains,
+        train_metric,
+        *categorical,
+    ) = pytensor.scan(
+        fit_one_round,
+        sequences=[weights, ranks],
+        outputs_info=[raw] + [None] * (5 + has_categories),
+        non_sequences=[X, Y, *settings, *split_inputs],
+        return_updates=False,
     )
 
     graph = {
@@ -1002,11 +1241,21 @@ def build_xgb_fit_graph(
         "train_metric": train_metric,
         "raw": raw_by_round[-1],
     }
+    if has_categories:
+        graph["left_categories"] = categorical[0]
     return graph
 
 
 def build_xgb_predict_graph(
-    X, init, features, thresholds, leaf_values, loss, max_depth
+    X,
+    init,
+    features,
+    thresholds,
+    leaf_values,
+    loss,
+    max_depth,
+    left_categories=None,
+    n_categories=None,
 ):
     """Build the symbolic graph that predicts with a fitted XGBoost-style model.
 
@@ -1017,7 +1266,8 @@ def build_xgb_predict_graph(
     Parameters
     ----------
     X : tensor of shape (n, F)
-        The rows to predict.
+        The rows to predict, with the codes from check_features in the
+        columns of the categorical features.
     init : float tensor of shape (K,)
         The starting raw prediction, from build_xgb_fit_graph.
     features : int tensor of shape (S, K, 2**max_depth - 1)
@@ -1030,6 +1280,11 @@ def build_xgb_predict_graph(
         The name of the loss.
     max_depth : int
         The depth of every tree.
+    left_categories : bool tensor of shape (S, K, 2**max_depth - 1, Q + 1) or None, default None
+        The sets of categories of every tree, from build_xgb_fit_graph.
+    n_categories : int tensor of shape (F,) or None, default None
+        The number of categories of each categorical feature, and 0 for each
+        numerical feature. None means that every feature is numerical.
 
     Returns
     -------
@@ -1041,6 +1296,15 @@ def build_xgb_predict_graph(
         class probabilities for classification.
     """
     raw, values = build_boosting_predict_graph(
-        X, init, features, thresholds, leaf_values, 1.0, loss, max_depth
+        X,
+        init,
+        features,
+        thresholds,
+        leaf_values,
+        1.0,
+        loss,
+        max_depth,
+        left_categories,
+        n_categories,
     )
     return raw, values

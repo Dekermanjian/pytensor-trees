@@ -24,7 +24,7 @@ iteration.
 
 In the shapes in the docstrings, S is the number of iterations, n is the number of rows, F is the number of features,
 J is the number of groups, N = 2 * max_leaf_nodes - 1 is the number of node slots of a tree, G is the number of
-interaction groups, and v is the number of validation rows.
+interaction groups, Q is the largest number of categories of any feature, and v is the number of validation rows.
 """
 
 import numpy as np
@@ -33,7 +33,7 @@ import pytensor.tensor as pt
 from pytensor.scan.utils import until
 
 from .._early_stopping import better_than_the_best_loss
-from ..hist._builder import build_hist_predict_graph
+from ..hist._builder import build_hist_predict_graph, tree_keys
 from ..hist._grower import build_hist_tree_graph, constraint_tensors
 from ._random_effects import (
     INITIAL_VARIANCE_STEPS,
@@ -45,18 +45,6 @@ from ._random_effects import (
     newton_leaf_values,
     update_variances,
     variance_loss,
-)
-
-# The arrays that describe a fitted tree, in the order that the scan returns them.
-TREE_KEYS = (
-    "features",
-    "bins",
-    "thresholds",
-    "left_children",
-    "values",
-    "gains",
-    "counts",
-    "depths",
 )
 
 
@@ -82,6 +70,7 @@ def build_gpboost_fit_graph(
     known_val=None,
     n_iter_no_change=None,
     tol=None,
+    n_categories=None,
 ):
     """Build the symbolic graph that fits every iteration of a GPBoost-style model.
 
@@ -124,8 +113,9 @@ def build_gpboost_fit_graph(
         True where interaction group g holds feature f. None means no
         constraint.
     X_val : float tensor of shape (v, F), optional
-        The feature values of the validation rows, not their bins. When it is
-        given, the graph also measures the mean squared error of the
+        The feature values of the validation rows, not their bins, with codes
+        in the columns of the categorical features. When it is given, the
+        graph also measures the mean squared error of the
         predictions for these rows after every iteration, including the
         group effects. The loop ends as soon as better_than_the_best_loss
         says so, and the group effects belong to the best iteration instead
@@ -142,6 +132,10 @@ def build_gpboost_fit_graph(
         The patience P of the stopping rule.
     tol : float or float scalar tensor, optional
         The tolerance of the stopping rule.
+    n_categories : int tensor of shape (F,) or None, default None
+        The number of categories of each categorical feature, and 0 for each
+        numerical feature, as in build_hist_tree_graph. None means that every
+        feature is numerical.
 
     Returns
     -------
@@ -163,7 +157,9 @@ def build_gpboost_fit_graph(
         "validation_loss" holds the mean squared error of the validation rows
         after every iteration, with shape (S,), and "best_iteration" is the
         iteration with the best error, counted from 0. "raw", "group_effects",
-        and "group_effect_variances" then belong to the best iteration.
+        and "group_effect_variances" then belong to the best iteration. With
+        n_categories, "left_categories" has shape (S, N, Q + 1) and holds the
+        sets of categories from build_hist_tree_graph.
     """
     X_binned = pt.as_tensor_variable(X_binned)
     y = pt.as_tensor_variable(y)
@@ -183,6 +179,9 @@ def build_gpboost_fit_graph(
         )
     ]
     settings += constraint_tensors(monotonic_cst, interaction_groups, X_binned.shape[1])
+    keys = tree_keys(n_categories)
+    if n_categories is not None:
+        settings.append(pt.as_tensor_variable(n_categories))
 
     counts = group_sums(pt.ones_like(y), groups, n_groups)
     # The variances are limited to a wide range around the variance of y, so that they stay finite even when one of
@@ -221,6 +220,7 @@ def build_gpboost_fit_graph(
         n_variance_steps,
         monotonic_cst,
         interaction_groups,
+        n_categories=None,
     ):
         """Fit one iteration. scan passes row s of ranks and the state after the previous iteration."""
         residual = y - raw
@@ -249,6 +249,7 @@ def build_gpboost_fit_graph(
             monotonic_cst,
             interaction_groups,
             return_bounds=True,
+            n_categories=n_categories,
         )
         leaf = tree["leaf"]
         n_slots = tree["features"].shape[0]
@@ -277,9 +278,7 @@ def build_gpboost_fit_graph(
             counts,
             residual_next.shape[0].astype(raw.dtype),
         )[0]
-        tree_arrays = tuple(
-            values if key == "values" else tree[key] for key in TREE_KEYS
-        )
+        tree_arrays = tuple(values if key == "values" else tree[key] for key in keys)
         return (
             (raw_next, log_variances) + tree_arrays + (loss / residual_next.shape[0],)
         )
@@ -341,7 +340,8 @@ def build_gpboost_fit_graph(
             The tolerance of the stopping rule.
         *inputs : tensors
             The remaining arguments of fit_one_iteration, in its order, from
-            X_binned to interaction_groups.
+            X_binned to interaction_groups, and n_categories when some feature
+            is categorical.
 
         Returns
         -------
@@ -349,7 +349,7 @@ def build_gpboost_fit_graph(
             The first five entries are raw, log_variances, raw_val, best_loss,
             and best_iteration after this iteration, which scan passes to the
             next iteration. The other entries are the arrays of the iteration's
-            tree in the order of TREE_KEYS, the training loss, the validation
+            tree in the order of tree_keys, the training loss, the validation
             error, and the group effects, which have shape (J,).
         condition : pytensor.scan.utils.until
             The condition that ends the loop after this iteration when the
@@ -359,7 +359,16 @@ def build_gpboost_fit_graph(
         raw, log_variances, *trees, train_loss = fit_one_iteration(
             rank, raw, log_variances, *inputs
         )
-        tree = dict(zip(TREE_KEYS, trees))
+        tree = dict(zip(keys, trees))
+        categorical = (
+            {}
+            if n_categories is None
+            else {
+                "left_categories": tree["left_categories"][None],
+                # Without categorical features, the last input is interaction_groups instead.
+                "n_categories": inputs[-1],
+            }
+        )
         # The prediction graph with a single tree and a start of 0 gives this iteration's change of F.
         raw_val = raw_val + build_gpboost_predict_graph(
             X_val,
@@ -369,6 +378,7 @@ def build_gpboost_fit_graph(
             tree["left_children"][None],
             tree["values"][None],
             pt.maximum(tree["depths"].max(), 1),
+            **categorical,
         )
         # These are the group effects that the model would have if the training ended here.
         effects = group_effects(
@@ -417,7 +427,7 @@ def build_gpboost_fit_graph(
                 pt.constant(np.inf, dtype=pytensor.config.floatX),
                 pt.constant(0, dtype="int64"),
             ]
-            + [None] * (len(TREE_KEYS) + 3),
+            + [None] * (len(keys) + 3),
             non_sequences=[
                 X_val,
                 pt.as_tensor_variable(y_val),
@@ -438,7 +448,7 @@ def build_gpboost_fit_graph(
         )
         best_iteration = best_iterations[-1]
         variances = pt.exp(log_variances_by_iteration)
-        graph = dict(zip(TREE_KEYS, trees))
+        graph = dict(zip(keys, trees))
         graph.update(
             init=init,
             variances=variances,
@@ -458,7 +468,7 @@ def build_gpboost_fit_graph(
     raw_by_iteration, log_variances_by_iteration, *trees, train_loss = pytensor.scan(
         fit_one_iteration,
         sequences=[ranks],
-        outputs_info=[raw, log_variances] + [None] * (len(TREE_KEYS) + 1),
+        outputs_info=[raw, log_variances] + [None] * (len(keys) + 1),
         non_sequences=[
             X_binned,
             y,
@@ -476,7 +486,7 @@ def build_gpboost_fit_graph(
     final_log_variances = log_variances_by_iteration[-1]
     noise_variance = pt.exp(final_log_variances[0])
     group_variance = pt.exp(final_log_variances[1])
-    graph = dict(zip(TREE_KEYS, trees))
+    graph = dict(zip(keys, trees))
     graph.update(
         init=init,
         variances=pt.exp(log_variances_by_iteration),
@@ -493,7 +503,15 @@ def build_gpboost_fit_graph(
 
 
 def build_gpboost_predict_graph(
-    X, init, features, thresholds, left_children, values, n_steps
+    X,
+    init,
+    features,
+    thresholds,
+    left_children,
+    values,
+    n_steps,
+    left_categories=None,
+    n_categories=None,
 ):
     """Build the symbolic graph that predicts the fixed effect F of new rows.
 
@@ -504,7 +522,8 @@ def build_gpboost_predict_graph(
     Parameters
     ----------
     X : tensor of shape (n, F)
-        The rows to predict.
+        The rows to predict, with codes in the columns of the categorical
+        features, as in build_hist_predict_graph.
     init : float scalar tensor
         The starting value of F, from build_gpboost_fit_graph.
     features : int tensor of shape (S, N)
@@ -518,6 +537,12 @@ def build_gpboost_predict_graph(
     n_steps : int or int scalar tensor
         The number of steps of tree_leaves, at least the depth of the deepest
         tree.
+    left_categories : bool tensor of shape (S, N, Q + 1) or None, default None
+        The sets of categories of every tree. They are needed only with
+        n_categories.
+    n_categories : int tensor of shape (F,) or None, default None
+        The number of categories of each categorical feature, and 0 for each
+        numerical feature. None means that every feature is numerical.
 
     Returns
     -------
@@ -525,6 +550,8 @@ def build_gpboost_predict_graph(
         The starting value plus the sum of the predictions of every tree.
     """
     init = pt.as_tensor_variable(init)
+    if n_categories is not None:
+        left_categories = pt.as_tensor_variable(left_categories)[:, None]
     raw, _ = build_hist_predict_graph(
         X,
         init[None],
@@ -534,5 +561,7 @@ def build_gpboost_predict_graph(
         pt.as_tensor_variable(values)[:, None, :],
         "squared_error",
         n_steps,
+        left_categories,
+        n_categories,
     )
     return raw[:, 0]

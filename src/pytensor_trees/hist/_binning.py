@@ -27,7 +27,7 @@ BINNING_SUBSAMPLE = 200_000
 ALMOST_INF = 1e300
 
 
-def compute_bin_thresholds(X, max_bins, rng=None):
+def compute_bin_thresholds(X, max_bins, rng=None, is_categorical=None):
     """Choose the bin thresholds of every feature, as scikit-learn's histogram gradient boosting does.
 
     Parameters
@@ -40,14 +40,19 @@ def compute_bin_thresholds(X, max_bins, rng=None):
         The source of random numbers for the sample of rows that is used when
         there are more than BINNING_SUBSAMPLE rows. None creates a new
         generator without a seed.
+    is_categorical : bool array of shape (F,) or None, default None
+        True for every categorical feature. Such a feature gets no
+        thresholds, because each of its categories is a bin of its own. None
+        means that every feature is numerical.
 
     Returns
     -------
     bin_thresholds : array of shape (max_bins, F) with dtype floatX
         Column f holds the thresholds of feature f in increasing order,
         followed by +inf for every unused row. A feature with B bins has B - 1
-        thresholds, so its column holds at least one +inf. A split may fall
-        after bin b of feature f only when bin_thresholds[b, f] is finite.
+        thresholds, so its column holds at least one +inf, and the column of a
+        categorical feature holds only +inf. A split may fall after bin b of
+        feature f only when bin_thresholds[b, f] is finite.
     """
     X = np.asarray(X, dtype="float64")
     n_rows, n_features = X.shape
@@ -60,6 +65,8 @@ def compute_bin_thresholds(X, max_bins, rng=None):
         (max_bins, n_features), np.inf, dtype=pytensor.config.floatX
     )
     for f in range(n_features):
+        if is_categorical is not None and is_categorical[f]:
+            continue
         column = np.sort(X[:, f])
         distinct = np.unique(column)
         if len(distinct) == 1:
