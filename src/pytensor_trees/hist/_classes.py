@@ -1,10 +1,10 @@
 """Histogram gradient boosting estimators with an interface like scikit-learn's.
 
 Each estimator builds the fitting and prediction graphs for its loss, compiles them with pytensor.function, and
-reuses the compiled functions for every later call to fit and predict. Apart from the loss and the use of early
-stopping, every setting is an input of the compiled functions, so changing it never requires compiling again. The
-bins and the random feature ranks for max_features are computed in NumPy by fit and passed to the compiled fitting
-function as inputs.
+reuses the compiled functions for every later call to fit and predict. Apart from the loss, the use of early stopping,
+and the use of categorical features, every setting is an input of the compiled functions, so changing it never requires
+compiling again. The bins, the codes of the categories, and the random feature ranks for max_features are computed in
+NumPy by fit and passed to the compiled fitting function as inputs.
 """
 
 import numpy as np
@@ -17,12 +17,18 @@ from .._early_stopping import (
     encode_validation_targets,
     prepare_validation_data,
 )
-from .._validation import check_features, check_new_features, check_targets
+from .._validation import check_new_features, check_targets
 from ..boosting._losses import encode_boosting_targets
 from ..forest._sampling import draw_feature_ranks
-from ..tree._binning import bin_features
 from ._binning import compute_bin_thresholds
 from ._builder import build_hist_fit_graph, build_hist_predict_graph
+from ._categories import (
+    bin_mixed_features,
+    categorical_mask,
+    category_counts,
+    check_categorical_features,
+    check_training_features,
+)
 from ._constraints import (
     check_interaction_cst,
     check_monotonic_cst,
@@ -42,10 +48,10 @@ class BaseHistGradientBoosting:
     public prediction methods. The settings have the same names and the
     same defaults as in scikit-learn's HistGradientBoostingRegressor and
     HistGradientBoostingClassifier, except that early_stopping is False by
-    default instead of "auto". scikit-learn's settings for missing values,
-    categorical features, and sample weights are not supported. Early
-    stopping always uses the loss of validation rows, which is
-    scikit-learn's scoring="loss".
+    default instead of "auto", and that categorical_features is None by
+    default instead of "from_dtype". scikit-learn's settings for missing
+    values and sample weights are not supported. Early stopping always uses
+    the loss of validation rows, which is scikit-learn's scoring="loss".
 
     Parameters
     ----------
@@ -118,6 +124,17 @@ class BaseHistGradientBoosting:
     tol : float, default 1e-7
         The amount by which a validation loss must be lower than an earlier
         one to count as an improvement. It must be at least 0.
+    categorical_features : array-like of bool, array-like of int, or None, default None
+        The features whose values are categories without an order, given as
+        one boolean per feature or as feature indices. The categories may be
+        numbers or strings, and a feature may have at most max_bins of them.
+        A split on such a feature sends a set of categories to the left
+        child. As in scikit-learn, a category goes to the right child when
+        the node has fewer than 10 rows of it, where the second derivatives
+        weight the rows. A category that fit never saw goes to the child with
+        more training rows. A categorical feature cannot have a monotonic
+        constraint. To mix numbers and strings, pass X as a table, as a list
+        of rows, or as a NumPy array with dtype=object.
 
     Attributes
     ----------
@@ -129,15 +146,27 @@ class BaseHistGradientBoosting:
         The starting raw prediction, which scikit-learn calls the baseline
         prediction.
     bin_thresholds_ : float array of shape (max_bins, F)
-        The bin thresholds from compute_bin_thresholds.
+        The bin thresholds from compute_bin_thresholds. The column of a
+        categorical feature holds only +inf.
+    categories_ : list of (array or None), or None
+        The sorted categories of each categorical feature, and None for each
+        numerical feature. It is None without categorical features.
     features_ : int array of shape (n_iter_, K, N)
         Entry [s, k] holds the split feature of every slot of tree k of
         iteration s, or -1 for a leaf or an unused slot. N is
         2 * n_leaves_ - 1.
     bins_ : int array of shape (n_iter_, K, N)
-        The split bin of every slot, or -1.
+        The split bin of every slot, or -1 for a slot without a split or with
+        a split on a categorical feature.
     thresholds_ : float array of shape (n_iter_, K, N)
-        The threshold of every split, or +inf.
+        The threshold of every split, or +inf for a slot without a split or
+        with a split on a categorical feature.
+    left_categories_ : bool array of shape (n_iter_, K, N, Q + 1) or None
+        Entry [s, k, i, q] is True when slot i splits on a categorical
+        feature f and sends the category categories_[f][q] to its left child.
+        Q is the largest number of categories of any feature. The last entry
+        of each slot stands for a category that fit never saw. It is None
+        without categorical features.
     left_children_ : int array of shape (n_iter_, K, N)
         The slot of every node's left child, or -1. The right child is in the
         next slot.
@@ -191,6 +220,7 @@ class BaseHistGradientBoosting:
         validation_fraction=0.1,
         n_iter_no_change=10,
         tol=1e-7,
+        categorical_features=None,
     ):
         """Store the settings. Nothing is compiled until fit is called."""
         if not float(learning_rate) > 0:
@@ -235,6 +265,7 @@ class BaseHistGradientBoosting:
             validation_fraction, tol
         )
         self.n_iter_no_change = check_patience("n_iter_no_change", n_iter_no_change)
+        self.categorical_features = check_categorical_features(categorical_features)
 
     def _stops_early(self, n_rows, has_validation_data):
         """Return whether a fit stops early.
@@ -277,15 +308,19 @@ class BaseHistGradientBoosting:
         depth_limit = self.max_depth if self.max_depth is not None else n_leaves - 1
         return n_leaves, depth_limit
 
-    def _compile(self, loss, stops_early=False):
+    def _compile(self, loss, stops_early=False, has_categories=False):
         """Build the fitting and prediction graphs for the given loss, and compile them.
 
         The compiled functions are stored as self._fit_function and
         self._predict_function. The settings are inputs of the fitting
-        function, so the graphs depend only on the loss and on the use of
-        early stopping. With early stopping, the fitting function also takes
-        the validation rows and the settings of the stopping rule, and it also
-        returns the validation loss of every iteration.
+        function, so the graphs depend only on the loss, on the use of early
+        stopping, and on the use of categorical features. With early stopping,
+        the fitting function also takes the validation rows and the settings
+        of the stopping rule, and it also returns the validation loss of every
+        iteration. With categorical features, both functions also take the
+        number of categories of each feature. The fitting function then
+        returns the sets of categories that the splits send to the left, and
+        the prediction function takes them.
 
         Parameters
         ----------
@@ -294,6 +329,9 @@ class BaseHistGradientBoosting:
         stops_early : bool, default False
             Whether the fitting graph stops early. A graph without early
             stopping does no extra work.
+        has_categories : bool, default False
+            Whether some feature is categorical. A graph without categorical
+            features does no extra work.
         """
         X_binned = pt.lmatrix("X_binned")
         Y = pt.matrix("Y")
@@ -326,6 +364,9 @@ class BaseHistGradientBoosting:
             "monotonic_cst": monotonic_cst,
             "interaction_groups": interaction_groups,
         }
+        n_categories = pt.lvector("n_categories")
+        if has_categories:
+            optional["n_categories"] = n_categories
         if stops_early:
             optional["X_val"] = pt.matrix("X_val")
             optional["Y_val"] = pt.matrix("Y_val")
@@ -346,6 +387,8 @@ class BaseHistGradientBoosting:
         ]
         if stops_early:
             outputs.append(graph["validation_loss"])
+        if has_categories:
+            outputs.append(graph["left_categories"])
         self._fit_function = pytensor.function(
             inputs + list(optional.values()), outputs
         )
@@ -357,17 +400,42 @@ class BaseHistGradientBoosting:
         left_children = pt.ltensor3("left_children")
         values = pt.tensor3("values")
         n_steps = pt.lscalar("n_steps")
+        categorical = {}
+        if has_categories:
+            categorical = {
+                "left_categories": pt.tensor(
+                    "left_categories", dtype="bool", shape=(None, None, None, None)
+                ),
+                "n_categories": n_categories,
+            }
         raw, predicted = build_hist_predict_graph(
-            X_new, init, features, thresholds, left_children, values, loss, n_steps
+            X_new,
+            init,
+            features,
+            thresholds,
+            left_children,
+            values,
+            loss,
+            n_steps,
+            **categorical,
         )
         self._predict_function = pytensor.function(
-            [X_new, init, features, thresholds, left_children, values, n_steps],
+            [
+                X_new,
+                init,
+                features,
+                thresholds,
+                left_children,
+                values,
+                n_steps,
+                *categorical.values(),
+            ],
             [raw, predicted],
         )
 
-        # Only the loss and the use of early stopping change the structure of the graphs, so fit recompiles only when
-        # one of them changes.
-        self._compiled_setup = (loss, stops_early)
+        # Only the loss, the use of early stopping, and the use of categorical features change the structure of the
+        # graphs, so fit recompiles only when one of them changes.
+        self._compiled_setup = (loss, stops_early, has_categories)
 
     def fit(self, X, y, X_val=None, y_val=None):
         """Compute the bins, draw the random numbers, fit every iteration, and return self.
@@ -375,7 +443,9 @@ class BaseHistGradientBoosting:
         Parameters
         ----------
         X : array-like of shape (n, F)
-            The training features. They must be finite numbers.
+            The training features. The numerical features must be finite
+            numbers. The categorical features may hold numbers or strings, and
+            none may be missing.
         y : array-like of shape (n,)
             The training targets. They are finite numbers for regression, and
             sortable labels for classification.
@@ -398,12 +468,14 @@ class BaseHistGradientBoosting:
         TypeError
             If X, y, X_val, or y_val is a sparse matrix.
         ValueError
-            If X or y is invalid, as described in check_features and
-            check_targets, if the validation rows cannot be used, as described
-            in prepare_validation_data, or if a constraint does not fit the
-            data.
+            If X or y is invalid, as described in check_features,
+            learn_categories, and check_targets, if the validation rows cannot
+            be used, as described in prepare_validation_data, or if
+            categorical_features or a constraint does not fit the data.
         """
-        X = check_features(X)
+        X, categories = check_training_features(
+            X, self.categorical_features, self.max_bins
+        )
         y = check_targets(y, len(X), self.task)
         n_features = X.shape[1]
         rng = np.random.default_rng(self.random_state)
@@ -417,11 +489,17 @@ class BaseHistGradientBoosting:
             "early_stopping",
             self.validation_fraction,
             rng,
+            categories,
         )
         # The number of trees per iteration depends on the number of classes, which the target matrix reveals.
         n_trees = encode_boosting_targets(y, self.task)[0].shape[1]
         n_leaves, _ = self._tree_size()
-        bin_thresholds = compute_bin_thresholds(X, self.max_bins, rng)
+        bin_thresholds = compute_bin_thresholds(
+            X,
+            self.max_bins,
+            rng,
+            categorical_mask(self.categorical_features, n_features),
+        )
         if self.max_features < 1.0:
             ranks = draw_feature_ranks(
                 rng, self.max_iter * n_trees, 2 * n_leaves - 1, n_features
@@ -433,9 +511,11 @@ class BaseHistGradientBoosting:
                 (self.max_iter * n_trees, 2 * n_leaves - 1, n_features),
             )
         ranks = ranks.reshape(self.max_iter, n_trees, 2 * n_leaves - 1, n_features)
-        return self._fit_with_draws(X, y, bin_thresholds, ranks, validation)
+        return self._fit_with_draws(X, y, bin_thresholds, ranks, validation, categories)
 
-    def _fit_with_draws(self, X, y, bin_thresholds, ranks, validation=None):
+    def _fit_with_draws(
+        self, X, y, bin_thresholds, ranks, validation=None, categories=None
+    ):
         """Fit every iteration with the given bins and feature ranks, and return self.
 
         fit calls this method with bins and ranks that it computed itself.
@@ -445,7 +525,8 @@ class BaseHistGradientBoosting:
         Parameters
         ----------
         X : array of shape (n, F)
-            The training features.
+            The training features, with codes in the columns of the
+            categorical features, as in check_features.
         y : array of shape (n,)
             The training targets.
         bin_thresholds : array of shape (M, F)
@@ -455,6 +536,9 @@ class BaseHistGradientBoosting:
         validation : tuple of (array, array) or None, default None
             The features and the targets of the validation rows. Early
             stopping is on when it is not None.
+        categories : list of (array or None) or None, default None
+            The categories of each feature, or None when every feature is
+            numerical.
 
         Returns
         -------
@@ -466,9 +550,10 @@ class BaseHistGradientBoosting:
         TypeError
             If monotonic_cst is a dict.
         ValueError
-            If a classifier gets targets with only one class, or if the
-            monotonic or interaction constraints do not fit the features or
-            the number of classes.
+            If a classifier gets targets with only one class, if the monotonic
+            or interaction constraints do not fit the features or the number
+            of classes, or if a categorical feature has a monotonic
+            constraint.
         """
         X = np.asarray(X, dtype=pytensor.config.floatX)
         Y, classes, loss = encode_boosting_targets(y, self.task)
@@ -480,6 +565,10 @@ class BaseHistGradientBoosting:
             )
         monotonic_cst = monotonic_vector(self.monotonic_cst, n_features)
         interaction_groups = interaction_matrix(self.interaction_cst, n_features)
+        has_categories = categories is not None
+        n_categories = category_counts(
+            categories if has_categories else [None] * n_features, monotonic_cst
+        )
         if classes is not None:
             self.classes_ = classes
         self.loss_ = loss
@@ -487,11 +576,12 @@ class BaseHistGradientBoosting:
         self.n_features_per_split_ = features_per_split(self.max_features, n_features)
         self.n_leaves_, depth_limit = self._tree_size()
         stops_early = validation is not None
-        if getattr(self, "_compiled_setup", None) != (loss, stops_early):
-            self._compile(loss, stops_early)
+        setup = (loss, stops_early, has_categories)
+        if getattr(self, "_compiled_setup", None) != setup:
+            self._compile(*setup)
         self.bin_thresholds_ = np.asarray(bin_thresholds, dtype=pytensor.config.floatX)
         inputs = [
-            bin_features(X, self.bin_thresholds_),
+            bin_mixed_features(X, self.bin_thresholds_, n_categories),
             Y,
             np.asarray(ranks, dtype="int64"),
             self.bin_thresholds_,
@@ -504,6 +594,8 @@ class BaseHistGradientBoosting:
             monotonic_cst,
             interaction_groups,
         ]
+        if has_categories:
+            inputs.append(n_categories)
         if stops_early:
             X_val, y_val = validation
             inputs += [
@@ -523,9 +615,11 @@ class BaseHistGradientBoosting:
             self.counts_,
             self.depths_,
             self.train_loss_,
-            *validation_loss,
+            *optional,
         ) = self._fit_function(*inputs)
-        self.validation_loss_ = validation_loss[0] if stops_early else None
+        self.left_categories_ = optional.pop() if has_categories else None
+        self.validation_loss_ = optional.pop() if stops_early else None
+        self.categories_ = categories
         self.n_iter_ = len(self.features_)
         self.n_features_in_ = n_features
         return self
@@ -566,8 +660,22 @@ class BaseHistGradientBoosting:
             self.left_children_,
             self.values_,
             n_steps,
+            *self._categorical_inputs(),
         )
         return raw, values
+
+    def _categorical_inputs(self):
+        """Return the inputs that the prediction function takes only for a model with categorical features.
+
+        Returns
+        -------
+        inputs : list of arrays
+            left_categories_ and the number of categories of each feature, or
+            an empty list without categorical features.
+        """
+        if self.categories_ is None:
+            return []
+        return [self.left_categories_, category_counts(self.categories_)]
 
 
 class HistGradientBoostingRegressor(BaseHistGradientBoosting):

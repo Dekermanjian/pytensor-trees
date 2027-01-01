@@ -13,7 +13,8 @@ _early_stopping says that the loss has stopped improving.
 
 In the shapes in the docstrings, S is the number of iterations, K is the number of trees per iteration, n is the
 number of rows, F is the number of features, N = 2 * max_leaf_nodes - 1 is the number of node slots of a tree, G is
-the number of interaction groups, and v is the number of validation rows.
+the number of interaction groups, Q is the largest number of categories of any feature, and v is the number of
+validation rows.
 """
 
 import pytensor
@@ -38,6 +39,24 @@ TREE_KEYS = (
 )
 
 
+def tree_keys(n_categories):
+    """Return the names of the arrays that describe a fitted tree, in the order that the scans return them.
+
+    Parameters
+    ----------
+    n_categories : int tensor of shape (F,) or None
+        The number of categories of each feature, or None when every feature
+        is numerical.
+
+    Returns
+    -------
+    keys : tuple of str
+        TREE_KEYS, followed by "left_categories" when some feature is
+        categorical.
+    """
+    return TREE_KEYS if n_categories is None else (*TREE_KEYS, "left_categories")
+
+
 def build_hist_stage_graph(
     X_binned,
     Y,
@@ -53,6 +72,7 @@ def build_hist_stage_graph(
     loss,
     monotonic_cst=None,
     interaction_groups=None,
+    n_categories=None,
 ):
     """Build the symbolic graph of one iteration, which grows K trees and improves the raw predictions.
 
@@ -89,6 +109,10 @@ def build_hist_stage_graph(
     interaction_groups : bool tensor of shape (G, F) or None, default None
         True where interaction group g holds feature f. None means no
         constraint.
+    n_categories : int tensor of shape (F,) or None, default None
+        The number of categories of each categorical feature, and 0 for each
+        numerical feature, as in build_hist_tree_graph. None means that every
+        feature is numerical.
 
     Returns
     -------
@@ -98,7 +122,9 @@ def build_hist_stage_graph(
         "gains", "counts", and "depths" have shape (K, N), so row k describes
         the tree for column k. "loss" is the training loss after the
         iteration. "gradient" and "hessian" are the outputs of
-        gradient_and_hessian before the iteration.
+        gradient_and_hessian before the iteration. With n_categories,
+        "left_categories" has shape (K, N, Q + 1) and holds the sets of
+        categories from build_hist_tree_graph.
     """
     X_binned = pt.as_tensor_variable(X_binned)
     Y = pt.as_tensor_variable(Y)
@@ -117,6 +143,9 @@ def build_hist_stage_graph(
         )
     ]
     settings += constraint_tensors(monotonic_cst, interaction_groups, X_binned.shape[1])
+    keys = tree_keys(n_categories)
+    if n_categories is not None:
+        settings.append(pt.as_tensor_variable(n_categories))
 
     gradient, hessian = gradient_and_hessian(Y, raw, loss)
 
@@ -134,6 +163,7 @@ def build_hist_stage_graph(
         max_depth,
         monotonic_cst,
         interaction_groups,
+        n_categories=None,
     ):
         """Grow the tree of one column. scan calls this once, with symbolic stand-ins for one column."""
         tree = build_hist_tree_graph(
@@ -150,8 +180,9 @@ def build_hist_stage_graph(
             max_depth,
             monotonic_cst,
             interaction_groups,
+            n_categories=n_categories,
         )
-        return tuple(tree[key] for key in TREE_KEYS) + (tree["update"],)
+        return tuple(tree[key] for key in keys) + (tree["update"],)
 
     # Column k of the gradient and of the second derivative, and row k of stage_rank, belong to tree k.
     *trees, update = pytensor.scan(
@@ -163,7 +194,7 @@ def build_hist_stage_graph(
     # update has shape (K, n) and already includes the learning rate.
     raw_next = raw + update.T
 
-    graph = dict(zip(TREE_KEYS, trees))
+    graph = dict(zip(keys, trees))
     graph.update(
         raw=raw_next,
         loss=training_loss(Y, raw_next, loss),
@@ -191,6 +222,7 @@ def build_hist_fit_graph(
     Y_val=None,
     n_iter_no_change=None,
     tol=None,
+    n_categories=None,
 ):
     """Build the symbolic graph that fits every iteration of a histogram gradient boosting model.
 
@@ -227,8 +259,10 @@ def build_hist_fit_graph(
         True where interaction group g holds feature f. None means no
         constraint.
     X_val : float tensor of shape (v, F), optional
-        The feature values of the validation rows, not their bins. When it is given, the graph also measures the
-        loss of these rows after every iteration, and the loop ends as soon as
+        The feature values of the validation rows, not their bins, with codes
+        in the columns of the categorical features, as in
+        build_hist_predict_graph. When it is given, the graph also measures
+        the loss of these rows after every iteration, and the loop ends as soon as
         better_than_the_reference_loss says so. Y_val, n_iter_no_change, and
         tol must then be given as well.
     Y_val : float tensor of shape (v, K), optional
@@ -238,6 +272,10 @@ def build_hist_fit_graph(
         The patience P of the stopping rule.
     tol : float or float scalar tensor, optional
         The tolerance of the stopping rule.
+    n_categories : int tensor of shape (F,) or None, default None
+        The number of categories of each categorical feature, and 0 for each
+        numerical feature, as in build_hist_tree_graph. None means that every
+        feature is numerical.
 
     Returns
     -------
@@ -250,7 +288,9 @@ def build_hist_fit_graph(
         predictions of the training rows after the last iteration, with
         shape (n, K). With validation rows, "validation_loss" holds their
         loss after every iteration, with shape (S,), and S is the number of
-        iterations that ran before the loop ended.
+        iterations that ran before the loop ended. With n_categories,
+        "left_categories" has shape (S, K, N, Q + 1) and holds the sets of
+        categories from build_hist_tree_graph.
     """
     X_binned = pt.as_tensor_variable(X_binned)
     Y = pt.as_tensor_variable(Y)
@@ -268,6 +308,9 @@ def build_hist_fit_graph(
         )
     ]
     settings += constraint_tensors(monotonic_cst, interaction_groups, X_binned.shape[1])
+    keys = tree_keys(n_categories)
+    if n_categories is not None:
+        settings.append(pt.as_tensor_variable(n_categories))
 
     # scikit-learn starts from the same constants as the subpackage boosting: the mean target, or the raw
     # prediction whose probabilities equal the share of each class.
@@ -291,6 +334,7 @@ def build_hist_fit_graph(
         max_depth,
         monotonic_cst,
         interaction_groups,
+        n_categories=None,
     ):
         """Fit one iteration. scan passes row s of ranks and the raw predictions of the previous step."""
         stage = build_hist_stage_graph(
@@ -308,10 +352,9 @@ def build_hist_fit_graph(
             loss,
             monotonic_cst,
             interaction_groups,
+            n_categories,
         )
-        return (
-            (stage["raw"],) + tuple(stage[key] for key in TREE_KEYS) + (stage["loss"],)
-        )
+        return (stage["raw"],) + tuple(stage[key] for key in keys) + (stage["loss"],)
 
     def fit_and_validate_one_iteration(
         stage_rank, raw, raw_val, losses, X_val, Y_val, tol, *inputs
@@ -342,7 +385,8 @@ def build_hist_fit_graph(
             The tolerance of the stopping rule.
         *inputs : tensors
             The remaining arguments of fit_one_iteration, in its order, from
-            X_binned to interaction_groups.
+            X_binned to interaction_groups, and n_categories when some feature
+            is categorical.
 
         Returns
         -------
@@ -350,13 +394,22 @@ def build_hist_fit_graph(
             The first three entries are raw, raw_val, and losses after this
             iteration, which scan passes to the next iteration. The other
             entries are the arrays of the iteration's trees in the order of
-            TREE_KEYS, the training loss, and the validation loss.
+            tree_keys, the training loss, and the validation loss.
         condition : pytensor.scan.utils.until
             The condition that ends the loop after this iteration when the
             stopping rule says so.
         """
         raw, *trees, train_loss = fit_one_iteration(stage_rank, raw, *inputs)
-        tree = dict(zip(TREE_KEYS, trees))
+        tree = dict(zip(keys, trees))
+        categorical = (
+            {}
+            if n_categories is None
+            else {
+                "left_categories": tree["left_categories"][None],
+                # Without categorical features, the last input is interaction_groups instead.
+                "n_categories": inputs[-1],
+            }
+        )
         # The prediction graph with a single iteration and a start of 0 gives this iteration's change of the raw
         # predictions. Every row reaches its leaf after as many steps as the deepest tree has levels.
         update_val, _ = build_hist_predict_graph(
@@ -368,6 +421,7 @@ def build_hist_fit_graph(
             tree["values"][None],
             loss,
             pt.maximum(tree["depths"].max(), 1),
+            **categorical,
         )
         raw_val = raw_val + update_val
         validation_loss = training_loss(Y_val, raw_val, loss)
@@ -390,7 +444,7 @@ def build_hist_fit_graph(
         raw_by_iteration, _, _, *trees, train_loss, validation_loss = pytensor.scan(
             fit_and_validate_one_iteration,
             sequences=[ranks],
-            outputs_info=[raw, raw_val, losses] + [None] * (len(TREE_KEYS) + 2),
+            outputs_info=[raw, raw_val, losses] + [None] * (len(keys) + 2),
             non_sequences=[
                 X_val,
                 Y_val,
@@ -402,7 +456,7 @@ def build_hist_fit_graph(
             ],
             return_updates=False,
         )
-        graph = dict(zip(TREE_KEYS, trees))
+        graph = dict(zip(keys, trees))
         graph.update(
             init=init,
             train_loss=train_loss,
@@ -416,17 +470,25 @@ def build_hist_fit_graph(
     raw_by_iteration, *trees, train_loss = pytensor.scan(
         fit_one_iteration,
         sequences=[ranks],
-        outputs_info=[raw] + [None] * (len(TREE_KEYS) + 1),
+        outputs_info=[raw] + [None] * (len(keys) + 1),
         non_sequences=[X_binned, Y, bin_thresholds, *settings],
         return_updates=False,
     )
 
-    graph = dict(zip(TREE_KEYS, trees))
+    graph = dict(zip(keys, trees))
     graph.update(init=init, train_loss=train_loss, raw=raw_by_iteration[-1])
     return graph
 
 
-def tree_leaves(X, features, thresholds, left_children, n_steps):
+def tree_leaves(
+    X,
+    features,
+    thresholds,
+    left_children,
+    n_steps,
+    left_categories=None,
+    n_categories=None,
+):
     """Send every row down many trees at once, and return the leaf that it reaches in each tree.
 
     All trees descend together, one level per step of a pytensor.scan. In
@@ -434,12 +496,15 @@ def tree_leaves(X, features, thresholds, left_children, n_steps):
     when its value is at most the threshold, as in scikit-learn, and to the
     right child otherwise. A row in a leaf stays there. After n_steps steps,
     every row has reached its leaf in every tree whose depth is at most
-    n_steps.
+    n_steps. In a node that splits on a categorical feature, the row moves to
+    the left child when the node's set holds the row's category.
 
     Parameters
     ----------
     X : tensor of shape (n, F)
-        The rows to send down the trees.
+        The rows to send down the trees. The column of a categorical feature
+        holds the codes from check_features, where the code Q stands for a
+        category that the training data does not have.
     features : int tensor of shape (T, N)
         The split feature of every slot of every tree, or -1. T is the number
         of trees.
@@ -450,6 +515,12 @@ def tree_leaves(X, features, thresholds, left_children, n_steps):
     n_steps : int or int scalar tensor
         The number of steps, at least 1 and at least the depth of the deepest
         tree.
+    left_categories : bool tensor of shape (T, N, Q + 1) or None, default None
+        True where a slot sends a category to its left child. It is needed
+        only with n_categories.
+    n_categories : int tensor of shape (F,) or None, default None
+        The number of categories of each categorical feature, and 0 for each
+        numerical feature. None means that every feature is numerical.
 
     Returns
     -------
@@ -463,11 +534,39 @@ def tree_leaves(X, features, thresholds, left_children, n_steps):
     trees = pt.arange(features.shape[0])[:, None]
     rows = pt.arange(X.shape[0])[None, :]
 
-    def descend(node, X, features, thresholds, left_children, trees, rows):
+    categorical = (
+        []
+        if n_categories is None
+        else [
+            pt.as_tensor_variable(left_categories),
+            pt.as_tensor_variable(n_categories),
+        ]
+    )
+
+    def descend(
+        node,
+        X,
+        features,
+        thresholds,
+        left_children,
+        trees,
+        rows,
+        left_categories=None,
+        n_categories=None,
+    ):
         """Move every row one level down in every tree."""
         feature = features[trees, node]  # The shape is (T, n).
         # A leaf has the feature -1. Reading column 0 for it is harmless, because the row stays in the leaf.
-        goes_right = pt.gt(X[rows, pt.maximum(feature, 0)], thresholds[trees, node])
+        column = pt.maximum(feature, 0)
+        value = X[rows, column]
+        goes_right = pt.gt(value, thresholds[trees, node])
+        if n_categories is not None:
+            # Only a categorical value is a code. A numerical value is replaced by 0, which is always a valid index.
+            is_categorical = pt.gt(n_categories[column], 0)
+            code = pt.switch(is_categorical, value, 0).astype("int64")
+            goes_right = pt.switch(
+                is_categorical, ~left_categories[trees, node, code], goes_right
+            )
         child = left_children[trees, node] + goes_right
         return pt.switch(pt.ge(feature, 0), child, node)
 
@@ -475,7 +574,15 @@ def tree_leaves(X, features, thresholds, left_children, n_steps):
     leaf = pytensor.scan(
         descend,
         outputs_info=[start],
-        non_sequences=[X, features, thresholds, left_children, trees, rows],
+        non_sequences=[
+            X,
+            features,
+            thresholds,
+            left_children,
+            trees,
+            rows,
+            *categorical,
+        ],
         n_steps=n_steps,
         return_updates=False,
     )[-1]
@@ -483,14 +590,24 @@ def tree_leaves(X, features, thresholds, left_children, n_steps):
 
 
 def build_hist_predict_graph(
-    X, init, features, thresholds, left_children, values, loss, n_steps
+    X,
+    init,
+    features,
+    thresholds,
+    left_children,
+    values,
+    loss,
+    n_steps,
+    left_categories=None,
+    n_categories=None,
 ):
     """Build the symbolic graph that predicts with a fitted histogram gradient boosting model.
 
     Parameters
     ----------
     X : tensor of shape (n, F)
-        The rows to predict.
+        The rows to predict, with codes in the columns of the categorical
+        features, as in tree_leaves.
     init : float tensor of shape (K,)
         The starting raw prediction, from build_hist_fit_graph.
     features : int tensor of shape (S, K, N)
@@ -506,6 +623,12 @@ def build_hist_predict_graph(
     n_steps : int or int scalar tensor
         The number of steps of tree_leaves, at least the depth of the deepest
         tree.
+    left_categories : bool tensor of shape (S, K, N, Q + 1) or None, default None
+        The sets of categories of every tree. They are needed only with
+        n_categories.
+    n_categories : int tensor of shape (F,) or None, default None
+        The number of categories of each categorical feature, and 0 for each
+        numerical feature. None means that every feature is numerical.
 
     Returns
     -------
@@ -529,8 +652,19 @@ def build_hist_predict_graph(
     def flat(array):
         return array.reshape((n_iterations * n_trees, n_slots))
 
+    if n_categories is not None:
+        left_categories = pt.as_tensor_variable(left_categories)
+        left_categories = left_categories.reshape(
+            (n_iterations * n_trees, n_slots, left_categories.shape[3])
+        )
     leaf = tree_leaves(
-        X, flat(features), flat(thresholds), flat(left_children), n_steps
+        X,
+        flat(features),
+        flat(thresholds),
+        flat(left_children),
+        n_steps,
+        left_categories,
+        n_categories,
     )
     per_tree = flat(values)[
         pt.arange(n_iterations * n_trees)[:, None], leaf

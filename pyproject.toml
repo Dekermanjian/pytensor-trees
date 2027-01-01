@@ -8,7 +8,7 @@ license-files = ["LICENSE"]
 authors = [
     { name = "Jonathan Dekermanjian", email = "Jonathan.Dekermanjian@gmail.com" }
 ]
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 dependencies = [
     "numpy>=2.5.5",
     "pytensor>=3.3.8",

@@ -14,8 +14,15 @@ bounds. A split on a constrained feature whose children are in the wrong order i
 constraint lets a node split only on the features of the groups that still apply to it. When max_features is below 1,
 the node draws its random share of the features from those features only.
 
+A categorical feature has one bin per category, and the order of these bins means nothing. As in scikit-learn, each node
+sorts the categories by their average gradient, and then scores the cuts along that order. The left child of such a
+split receives a set of categories instead of all values up to a threshold. Walter D. Fisher showed in 1958 that, for
+the squared error, one of the cuts along the order of the plain averages is the best of all possible divisions into two
+groups. scikit-learn moves the averages of small categories toward 0 first, so its order can differ a little.
+
 In the shapes in the docstrings, C is the number of nodes, n is the number of rows, k is a number of rows that can be
-smaller than n, F is the number of features, and M is the number of bins per feature.
+smaller than n, F is the number of features, and M is the number of bins per feature. E is the number of categorical
+features, and Q is the largest number of categories of any feature.
 """
 
 import numpy as np
@@ -25,6 +32,10 @@ import pytensor.tensor as pt
 MIN_HESSIAN_TO_SPLIT = 1e-3
 # scikit-learn adds this tiny number to the denominator of every node value, so that it never divides by 0.
 VALUE_EPSILON = 1e-15
+# scikit-learn sends a category to the right child when the node has too few rows of it. The limit is this number of
+# rows, where the second derivatives weight the rows. scikit-learn also adds the same number to the denominator of a
+# category's average gradient, which moves the averages of small categories toward 0.
+MIN_CATEGORY_SUPPORT = 10.0
 
 
 def node_values(
@@ -149,7 +160,7 @@ def split_gains(
         The sums G and H of each node.
     node_value : float tensor of shape (C,)
         The value of each node, which enters the node's loss.
-    valid_gap : bool tensor of shape (M, F, 1)
+    valid_gap : bool tensor of shape (M, F, 1) or (M, F, C)
         True where a split may fall after bin b of feature f.
     l2_regularization : float or float scalar tensor
         The L2 penalty on the values.
@@ -361,6 +372,123 @@ def cumulative_histograms(hist):
     return count_left, sum_left
 
 
+def category_splits(hist):
+    """List the candidate splits of every categorical feature, as scikit-learn's _find_best_bin_to_split_category does.
+
+    Each node looks at each categorical feature on its own. A category is
+    usable when the node has enough rows of it, as MIN_CATEGORY_SUPPORT
+    describes. The usable categories are sorted by their average gradient.
+    The first candidates send the first, the first two, and so on up to half
+    of the sorted categories to the left child. The next candidates send the
+    last, the last two, and so on up to half of them to the left child. All
+    other categories go to the right child, which therefore always receives
+    the categories that are not usable.
+
+    Together, the candidates cover every cut along the sorted order. A
+    feature with u usable categories has at most u candidates, so the
+    candidates fit into Q positions. Every candidate adds one category to
+    the left child of the candidate before it, except for the first one of
+    the second kind, which starts again with a single category.
+
+    Parameters
+    ----------
+    hist : float tensor of shape (C, E, Q, 3)
+        The histograms of the categorical features, in the layout of
+        node_histograms. Bin q holds the rows of category q.
+
+    Returns
+    -------
+    splits : dict
+        "category" has shape (C, E, Q), and entry q holds the category that
+        candidate q adds to the left child. "first" has the same shape and
+        holds the position of the candidate that started with a single
+        category, so the left child of candidate q receives the categories at
+        the positions first to q. "left" has shape (C, E, Q, 3) and holds the
+        number of rows and the sums of g and h of the left child. "total"
+        has shape (C, E, 3) and holds the same numbers for the whole node.
+        "valid" has shape (C, E, Q) and is True for the positions that hold a
+        candidate.
+    """
+    hist = pt.as_tensor_variable(hist)
+    n_nodes, n_features, n_positions = hist.shape[0], hist.shape[1], hist.shape[2]
+    node = pt.arange(n_nodes)[:, None, None]
+    column = pt.arange(n_features)[None, :, None]
+    position = pt.arange(n_positions)[None, None, :]
+    total = pt.sum(hist, axis=2)
+
+    # scikit-learn scales the second derivatives of a node so that they add up to its number of rows, and compares each
+    # category's scaled sum with the limit. Multiplying both sides by the node's sum avoids a division.
+    usable = pt.ge(
+        hist[..., 2] * total[:, :, None, 0], MIN_CATEGORY_SUPPORT * total[:, :, None, 2]
+    )
+    average = hist[..., 1] / (hist[..., 2] + MIN_CATEGORY_SUPPORT)
+    # A merge sort keeps categories with equal averages in the order of their codes.
+    order = pt.argsort(
+        pt.switch(usable, average, np.inf), axis=-1, kind="mergesort"
+    )  # The shape is (C, E, Q), and the usable categories come first.
+    n_usable = pt.sum(usable, axis=-1, dtype="int64")[:, :, None]
+
+    # The candidates from the front come first, and the candidates from the back follow. Both kinds stop at the middle.
+    # A single usable category gives no candidate.
+    n_front = pt.switch(pt.gt(n_usable, 1), (n_usable + 1) // 2, 0)
+    n_candidates = pt.switch(pt.gt(n_usable, 1), 2 * n_front - 1, 0)
+    from_front = pt.lt(position, n_front)
+    # Positions without a candidate may fall below 0 here. They are set to 0, and valid marks them as unused.
+    sorted_position = pt.switch(
+        from_front, position, pt.maximum(n_usable - 1 - (position - n_front), 0)
+    )
+    category = order[node, column, sorted_position]
+
+    # One cumulative sum serves both kinds. The candidates from the back subtract what the front ones added up.
+    added = pt.cumsum(hist[node, column, category], axis=2)
+    front_total = added[node, column, pt.maximum(n_front - 1, 0)]
+    left = pt.switch(from_front[..., None], added, added - front_total)
+    return {
+        "category": category,
+        "first": pt.switch(from_front, 0, n_front),
+        "left": left,
+        "total": total,
+        "valid": pt.lt(position, n_candidates),
+    }
+
+
+def candidate_categories(splits, column, position):
+    """Return the set of categories that belongs to the chosen candidate of each node.
+
+    In this module, the set goes to the left child. The subpackage xgb lists
+    its candidates in the same form, but sends the set to the right child, as
+    XGBoost does.
+
+    Parameters
+    ----------
+    splits : dict
+        The output of category_splits, of which only "category" and "first"
+        are used.
+    column : int tensor of shape (C,)
+        The categorical feature of each node's split, counted from 0 to
+        E - 1 among the categorical features.
+    position : int tensor of shape (C,)
+        The position of each node's candidate.
+
+    Returns
+    -------
+    chosen : bool tensor of shape (C, Q)
+        True where the set of node c holds category q.
+    """
+    nodes = pt.arange(column.shape[0])
+    category = splits["category"][nodes, column]  # The shape is (C, Q).
+    first = splits["first"][nodes, column, position]
+    positions = pt.arange(category.shape[1])[None, :]
+    in_set = pt.ge(positions, first[:, None]) & pt.le(positions, position[:, None])
+    # A position without a candidate can repeat a category that another position holds. Adding the marks up keeps the
+    # mark of the chosen position, while assigning them could overwrite it.
+    marks = pt.inc_subtensor(
+        pt.zeros_like(category)[nodes[:, None], category], in_set.astype(category.dtype)
+    )
+    chosen = pt.gt(marks, 0)
+    return chosen
+
+
 def evaluate_histograms(
     hist,
     valid_gap,
@@ -374,6 +502,7 @@ def evaluate_histograms(
     upper_bound=None,
     monotonic_cst=None,
     allowed_features=None,
+    n_categories=None,
 ):
     """Find the best split of each of a few nodes from their histograms.
 
@@ -382,14 +511,17 @@ def evaluate_histograms(
     each node's totals, which give the
     node's number of rows, its sums G and H, and, unless the caller passes
     it, its value. Then split_gains scores every candidate split, and
-    choose_node_splits picks the best one.
+    choose_node_splits picks the best one. For the categorical features,
+    category_splits lists the candidates, and their gains take the places of
+    the bins.
 
     Parameters
     ----------
     hist : float tensor of shape (C, F, M, 3)
         The histograms of the nodes, in the layout of node_histograms.
     valid_gap : bool tensor of shape (M, F)
-        True where a split may fall after bin b of feature f.
+        True where a split may fall after bin b of feature f. It is False for
+        every bin of a categorical feature.
     rank : int tensor of shape (C, F)
         The drawing order of the features for each node.
     n_features_per_split : int, int scalar tensor, or int tensor of shape (F + 1,)
@@ -417,6 +549,11 @@ def evaluate_histograms(
     allowed_features : bool tensor of shape (C, F) or None, default None
         True where node c may split on feature f. None lets every node use
         every feature.
+    n_categories : int tensor of shape (F,) or None, default None
+        The number of categories of each categorical feature, and 0 for each
+        numerical feature. At least one feature must be categorical. None
+        means that every feature is numerical, and the graph then does no
+        extra work.
 
     Returns
     -------
@@ -426,7 +563,12 @@ def evaluate_histograms(
         has shape (M, F, C) and holds the gain of every candidate split.
         "feature", "bin", and "best_gain" have shape (C,) and describe each
         node's best split. "count_left" and "sum_left" are the cumulative
-        histograms, with the shapes (M, F, C) and (M, F, C, 2).
+        histograms, with the shapes (M, F, C) and (M, F, C, 2). With
+        n_categories, "left_categories" has shape (C, Q). It is True where
+        category q goes to the left child of node c's best split, and it is
+        False everywhere when that split is on a numerical feature. For a
+        split on a categorical feature, "bin" is the position of the
+        candidate in category_splits.
     """
     count_left, sum_left = cumulative_histograms(hist)
     count_right = count_left[-1] - count_left
@@ -454,6 +596,30 @@ def evaluate_histograms(
         upper_bound=upper_bound,
         monotonic_cst=monotonic_cst,
     )
+    if n_categories is not None:
+        n_categories = pt.as_tensor_variable(n_categories)
+        is_categorical = pt.gt(n_categories, 0)
+        categorical_features = pt.nonzero(is_categorical)[0]
+        n_positions = pt.max(n_categories)
+        splits = category_splits(hist[:, :, :n_positions][:, categorical_features])
+        # split_gains takes the candidates first and the nodes last. Categorical features have no monotonic
+        # constraints, but the bounds from other features still apply to their children.
+        left = splits["left"].transpose(2, 1, 0, 3)
+        right = splits["total"].transpose(1, 0, 2)[None] - left
+        category_gain = split_gains(
+            left[..., 0],
+            left[..., 1:],
+            right[..., 0],
+            right[..., 1:],
+            node_sums,
+            value,
+            splits["valid"].transpose(2, 1, 0),
+            l2_regularization,
+            min_samples_leaf,
+            lower_bound=lower_bound,
+            upper_bound=upper_bound,
+        )
+        gain = pt.set_subtensor(gain[:n_positions, categorical_features], category_gain)
     feature, split_bin, best_gain = choose_node_splits(
         gain, rank, n_features_per_split, allowed_features
     )
@@ -468,6 +634,16 @@ def evaluate_histograms(
         "count_left": count_left,
         "sum_left": sum_left,
     }
+    if n_categories is not None:
+        # The column of a numerical feature, and the position of its bin, do not matter, because its set is emptied.
+        splits_categories = is_categorical[feature]
+        column = pt.switch(
+            splits_categories, pt.cumsum(is_categorical.astype("int64"))[feature] - 1, 0
+        )
+        sets = candidate_categories(
+            splits, column, pt.switch(splits_categories, split_bin, 0)
+        )
+        evaluation["left_categories"] = sets & splits_categories[:, None]
     return evaluation
 
 
@@ -485,6 +661,7 @@ def evaluate_nodes(
     root=False,
     monotonic_cst=None,
     allowed_features=None,
+    n_categories=None,
 ):
     """Build the histograms of a few nodes, and find the best split of each one.
 
@@ -526,6 +703,11 @@ def evaluate_nodes(
     allowed_features : bool tensor of shape (C, F) or None, default None
         True where node c may split on feature f. None lets every node use
         every feature.
+    n_categories : int tensor of shape (F,) or None, default None
+        The number of categories of each categorical feature, and 0 for each
+        numerical feature. At least one feature must be categorical. None
+        means that every feature is numerical, and the graph then does no
+        extra work.
 
     Returns
     -------
@@ -544,6 +726,7 @@ def evaluate_nodes(
         root=root,
         monotonic_cst=monotonic_cst,
         allowed_features=allowed_features,
+        n_categories=n_categories,
     )
     evaluation["hist"] = hist
     return evaluation

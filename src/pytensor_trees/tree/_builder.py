@@ -33,25 +33,38 @@ from ._splitter import (
 )
 
 
-def route_to_children(X, node, feature, threshold):
+def route_to_children(
+    X, node, feature, threshold, left_categories=None, n_categories=None
+):
     """Move every row from its node on one level to a node on the next level.
 
     Parameters
     ----------
     X : tensor of shape (n, F)
-        The feature matrix.
+        The feature matrix. The column of a categorical feature holds the
+        codes from check_features.
     node : int tensor of shape (n,)
         Each row's node on the current level.
     feature : int tensor of shape (K,)
         The split feature of each node on the current level, or -1.
     threshold : float tensor of shape (K,)
         The threshold of each node on the current level, or +inf.
+    left_categories : bool tensor of shape (K, Q + 1) or None, default None
+        True where a node splits on a categorical feature and sends category
+        q to its left child. Q is the largest number of categories of any
+        feature, and the last column stands for a category that the training
+        data does not have. It is needed only with n_categories.
+    n_categories : int tensor of shape (F,) or None, default None
+        The number of categories of each categorical feature, and 0 for each
+        numerical feature. None means that every feature is numerical.
 
     Returns
     -------
     child : int tensor of shape (n,)
         Each row's node on the next level. A row in node k goes to 2k when
-        X[row, feature[k]] <= threshold[k], and to 2k + 1 otherwise.
+        X[row, feature[k]] <= threshold[k], and to 2k + 1 otherwise. When
+        node k splits on a categorical feature, the row goes to 2k when
+        left_categories holds its category.
     """
     X = pt.as_tensor_variable(X)
     node = pt.as_tensor_variable(node)
@@ -62,7 +75,15 @@ def route_to_children(X, node, feature, threshold):
     # A node without a split has feature -1 and threshold +inf. Reading column 0 for it is harmless,
     # because no value is greater than +inf, so every row of that node goes left.
     column = pt.maximum(feature[node], 0)
-    go_right = pt.gt(X[rows, column], threshold[node])
+    value = X[rows, column]
+    go_right = pt.gt(value, threshold[node])
+    if n_categories is not None:
+        n_categories = pt.as_tensor_variable(n_categories)
+        left_categories = pt.as_tensor_variable(left_categories)
+        # Only a categorical value is a code. Any other value is replaced by 0, which is always a valid index.
+        is_categorical = pt.ge(feature[node], 0) & pt.gt(n_categories[column], 0)
+        code = pt.switch(is_categorical, value, 0).astype("int64")
+        go_right = pt.switch(is_categorical, ~left_categories[node, code], go_right)
     child = 2 * node + go_right.astype("int64")
     return child
 
@@ -262,7 +283,15 @@ def build_binned_fit_graph(X, Y, X_binned, bin_edges, max_depth):
     return graph
 
 
-def build_predict_graph(X, features, thresholds, leaf_values, max_depth):
+def build_predict_graph(
+    X,
+    features,
+    thresholds,
+    leaf_values,
+    max_depth,
+    left_categories=None,
+    n_categories=None,
+):
     """Build the symbolic graph that predicts with a fitted tree.
 
     Parameters
@@ -277,6 +306,10 @@ def build_predict_graph(X, features, thresholds, leaf_values, max_depth):
         The leaf values, from build_fit_graph.
     max_depth : int
         The depth of the tree.
+    left_categories : bool tensor of shape (2**max_depth - 1, Q + 1) or None, default None
+        The sets of categories in heap order, as in route_to_children.
+    n_categories : int tensor of shape (F,) or None, default None
+        The number of categories of each feature, as in route_to_children.
 
     Returns
     -------
@@ -296,6 +329,8 @@ def build_predict_graph(X, features, thresholds, leaf_values, max_depth):
             node,
             features[start : start + n_nodes],
             thresholds[start : start + n_nodes],
+            None if n_categories is None else left_categories[start : start + n_nodes],
+            n_categories,
         )
     predictions = leaf_values[node]
     return predictions

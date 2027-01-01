@@ -171,14 +171,12 @@ def left_right_statistics(order, member, Y):
     return count_left, sum_left, count_right, sum_right
 
 
-def binned_left_right_statistics(X_binned, node, weight, Y, n_bins, n_nodes):
-    """Count and sum the targets on both sides of every gap between bins.
+def bin_statistics(X_binned, node, weight, Y, n_bins, n_nodes):
+    """Count and sum the targets of the rows in every bin.
 
-    The outputs have the same meaning as those of left_right_statistics,
-    with bins in place of sorted positions: the left side of gap b holds the
-    rows of the node in bins 0 through b. Each row adds its weighted target
-    to exactly one histogram cell per feature, the cell of its bin and its
-    node, so the work grows with n * F and not with n * F * K.
+    Each row adds its weighted target to exactly one histogram cell per
+    feature, the cell of its bin and its node, so the work grows with n * F
+    and not with n * F * K.
 
     Parameters
     ----------
@@ -187,25 +185,19 @@ def binned_left_right_statistics(X_binned, node, weight, Y, n_bins, n_nodes):
     node : int tensor of shape (n,)
         The node that each row belongs to on the current level.
     weight : float tensor of shape (n,)
-        The weight of each row. A single tree gives every row the weight 1.
+        The weight of each row.
     Y : float tensor of shape (n, T)
         The target matrix from encode_targets.
     n_bins : int or int scalar tensor
-        The number of bins per feature, B, which is the number of rows of the
-        bin edges.
+        The number of bins per feature, B.
     n_nodes : int
         The number of nodes on the current level, K.
 
     Returns
     -------
-    count_left : float tensor of shape (B, F, K)
-        The total weight of the rows of node k in bins 0 through b of
-        feature f.
-    sum_left : float tensor of shape (B, F, K, T)
-        The weighted sum of Y over those same rows.
-    count_right : float tensor of shape (B, F, K)
-        The total weight of the rows of node k in the bins after b.
-    sum_right : float tensor of shape (B, F, K, T)
+    counts : float tensor of shape (B, F, K)
+        The total weight of the rows of node k in bin b of feature f.
+    sums : float tensor of shape (B, F, K, T)
         The weighted sum of Y over those same rows.
     """
     X_binned = pt.as_tensor_variable(X_binned)
@@ -235,7 +227,46 @@ def binned_left_right_statistics(X_binned, node, weight, Y, n_bins, n_nodes):
     sums = sums.reshape((n_features, n_bins, n_nodes, n_targets)).transpose(
         1, 0, 2, 3
     )  # The shape is (B, F, K, T).
+    return counts, sums
 
+
+def binned_left_right_statistics(X_binned, node, weight, Y, n_bins, n_nodes):
+    """Count and sum the targets on both sides of every gap between bins.
+
+    The outputs have the same meaning as those of left_right_statistics,
+    with bins in place of sorted positions: the left side of gap b holds the
+    rows of the node in bins 0 through b. They are the cumulative sums of the
+    histograms from bin_statistics.
+
+    Parameters
+    ----------
+    X_binned : int tensor of shape (n, F)
+        The bin of every value, from bin_features.
+    node : int tensor of shape (n,)
+        The node that each row belongs to on the current level.
+    weight : float tensor of shape (n,)
+        The weight of each row. A single tree gives every row the weight 1.
+    Y : float tensor of shape (n, T)
+        The target matrix from encode_targets.
+    n_bins : int or int scalar tensor
+        The number of bins per feature, B, which is the number of rows of the
+        bin edges.
+    n_nodes : int
+        The number of nodes on the current level, K.
+
+    Returns
+    -------
+    count_left : float tensor of shape (B, F, K)
+        The total weight of the rows of node k in bins 0 through b of
+        feature f.
+    sum_left : float tensor of shape (B, F, K, T)
+        The weighted sum of Y over those same rows.
+    count_right : float tensor of shape (B, F, K)
+        The total weight of the rows of node k in the bins after b.
+    sum_right : float tensor of shape (B, F, K, T)
+        The weighted sum of Y over those same rows.
+    """
+    counts, sums = bin_statistics(X_binned, node, weight, Y, n_bins, n_nodes)
     count_left = pt.cumsum(counts, axis=0)
     sum_left = pt.cumsum(sums, axis=0)
     # The last cumulative row holds each node's totals.

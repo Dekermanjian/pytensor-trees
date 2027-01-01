@@ -1,10 +1,11 @@
 """A GPBoost-style regressor with grouped random effects, with an interface like scikit-learn's.
 
 The estimator builds its fitting and prediction graphs once, compiles them with pytensor.function, and reuses the
-compiled functions for every later call to fit and predict. Apart from the use of early stopping, every setting is an
-input of the compiled functions, so changing it never requires compiling again. As in the subpackage hist, the bins and
-the random feature ranks for max_features are computed in NumPy by fit and passed to the compiled fitting function as
-inputs. The group labels are coded as integers in NumPy as well.
+compiled functions for every later call to fit and predict. Apart from the use of early stopping and of categorical
+features, every setting is an input of the compiled functions, so changing it never requires compiling again. As in the
+subpackage hist, the bins, the codes of the categories, and the random feature ranks for max_features are computed in
+NumPy by fit and passed to the compiled fitting function as inputs. The group labels are coded as integers in NumPy as
+well.
 """
 
 import numpy as np
@@ -12,8 +13,8 @@ import pytensor
 import pytensor.tensor as pt
 
 from .._early_stopping import split_validation_rows
+from .._labels import label_positions, unique_labels
 from .._validation import (
-    check_features,
     check_groups,
     check_new_features,
     check_targets,
@@ -21,10 +22,15 @@ from .._validation import (
 )
 from ..forest._sampling import draw_feature_ranks
 from ..hist._binning import compute_bin_thresholds
+from ..hist._categories import (
+    bin_mixed_features,
+    categorical_mask,
+    category_counts,
+    check_training_features,
+)
 from ..hist._classes import BaseHistGradientBoosting
 from ..hist._constraints import interaction_matrix, monotonic_vector
 from ..hist._sampling import features_per_split, features_per_split_table
-from ..tree._binning import bin_features
 from ._builder import build_gpboost_fit_graph, build_gpboost_predict_graph
 
 
@@ -114,6 +120,12 @@ class GPBoostRegressor(BaseHistGradientBoosting):
     tol : float, default 1e-7
         The amount by which a validation error must be lower than the best
         one to replace it. It must be at least 0.
+    categorical_features : array-like of bool, array-like of int, or None, default None
+        The features whose values are categories without an order, as in
+        HistGradientBoostingRegressor. The trees learn from them as part of F.
+        A label with many categories and few rows in each, such as a store or
+        a patient, usually belongs in the groups that fit takes instead,
+        because the model then pulls the effects of small groups toward 0.
 
     Attributes
     ----------
@@ -142,14 +154,26 @@ class GPBoostRegressor(BaseHistGradientBoosting):
     variances_ : float array of shape (n_iter_, 2)
         The noise variance and the group variance that each iteration used.
     bin_thresholds_ : float array of shape (max_bins, F)
-        The bin thresholds from compute_bin_thresholds.
+        The bin thresholds from compute_bin_thresholds. The column of a
+        categorical feature holds only +inf.
+    categories_ : list of (array or None), or None
+        The sorted categories of each categorical feature, and None for each
+        numerical feature. It is None without categorical features.
     features_ : int array of shape (n_iter_, N)
         Row s holds the split feature of every slot of the tree of iteration
         s, or -1 for a leaf or an unused slot. N is 2 * n_leaves_ - 1.
     bins_ : int array of shape (n_iter_, N)
-        The split bin of every slot, or -1.
+        The split bin of every slot, or -1 for a slot without a split or with
+        a split on a categorical feature.
     thresholds_ : float array of shape (n_iter_, N)
-        The threshold of every split, or +inf.
+        The threshold of every split, or +inf for a slot without a split or
+        with a split on a categorical feature.
+    left_categories_ : bool array of shape (n_iter_, N, Q + 1) or None
+        Entry [s, i, q] is True when slot i splits on a categorical feature f
+        and sends the category categories_[f][q] to its left child. Q is the
+        largest number of categories of any feature. The last entry of each
+        slot stands for a category that fit never saw. It is None without
+        categorical features.
     left_children_ : int array of shape (n_iter_, N)
         The slot of every node's left child, or -1. The right child is in the
         next slot.
@@ -200,6 +224,7 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         validation_fraction=0.1,
         n_iter_no_change=10,
         tol=1e-7,
+        categorical_features=None,
     ):
         """Store the settings. Nothing is compiled until fit is called."""
         super().__init__(
@@ -218,26 +243,34 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             validation_fraction=validation_fraction,
             n_iter_no_change=n_iter_no_change,
             tol=tol,
+            categorical_features=categorical_features,
         )
         if int(n_variance_steps) < 0:
             raise ValueError("n_variance_steps must be at least 0.")
         self.n_variance_steps = int(n_variance_steps)
 
-    def _compile(self, stops_early=False):
+    def _compile(self, stops_early=False, has_categories=False):
         """Build the fitting and prediction graphs and compile them.
 
         The compiled functions are stored as self._fit_function and
         self._predict_function. The settings are inputs of the fitting
-        function, so the graphs depend only on the use of early stopping. With
-        early stopping, the fitting function also takes the validation rows
-        and the settings of the stopping rule, and it also returns the
-        validation error of every iteration and the best iteration.
+        function, so the graphs depend only on the use of early stopping and
+        of categorical features. With early stopping, the fitting function
+        also takes the validation rows and the settings of the stopping rule,
+        and it also returns the validation error of every iteration and the
+        best iteration. With categorical features, both functions also take
+        the number of categories of each feature. The fitting function then
+        returns the sets of categories that the splits send to the left, and
+        the prediction function takes them.
 
         Parameters
         ----------
         stops_early : bool, default False
             Whether the fitting graph stops early. A graph without early
             stopping does no extra work.
+        has_categories : bool, default False
+            Whether some feature is categorical. A graph without categorical
+            features does no extra work.
         """
         X_binned = pt.lmatrix("X_binned")
         y = pt.vector("y")
@@ -275,6 +308,9 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             "monotonic_cst": monotonic_cst,
             "interaction_groups": interaction_groups,
         }
+        n_categories = pt.lvector("n_categories")
+        if has_categories:
+            optional["n_categories"] = n_categories
         if stops_early:
             optional["X_val"] = pt.matrix("X_val")
             optional["y_val"] = pt.vector("y_val")
@@ -300,6 +336,8 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         ]
         if stops_early:
             outputs += [graph["validation_loss"], graph["best_iteration"]]
+        if has_categories:
+            outputs.append(graph["left_categories"])
         self._fit_function = pytensor.function(
             inputs + list(optional.values()), outputs
         )
@@ -311,15 +349,18 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         left_children = pt.lmatrix("left_children")
         values = pt.matrix("values")
         n_steps = pt.lscalar("n_steps")
-        fixed = build_gpboost_predict_graph(
-            X_new, init, features, thresholds, left_children, values, n_steps
-        )
-        self._predict_function = pytensor.function(
-            [X_new, init, features, thresholds, left_children, values, n_steps], fixed
-        )
+        inputs = [X_new, init, features, thresholds, left_children, values, n_steps]
+        if has_categories:
+            inputs += [
+                pt.tensor("left_categories", dtype="bool", shape=(None, None, None)),
+                n_categories,
+            ]
+        fixed = build_gpboost_predict_graph(*inputs)
+        self._predict_function = pytensor.function(inputs, fixed)
 
-        # Only the use of early stopping changes the structure of the graphs, so fit recompiles only when it changes.
-        self._compiled_setup = stops_early
+        # Only the use of early stopping and of categorical features change the structure of the graphs, so fit
+        # recompiles only when one of them changes.
+        self._compiled_setup = (stops_early, has_categories)
 
     def fit(self, X, y, groups, X_val=None, y_val=None, groups_val=None):
         """Compute the bins, draw the random numbers, fit every iteration, and return self.
@@ -327,7 +368,9 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         Parameters
         ----------
         X : array-like of shape (n, F)
-            The training features. They must be finite numbers.
+            The training features. The numerical features must be finite
+            numbers. The categorical features may hold numbers or strings, and
+            none may be missing.
         y : array-like of shape (n,)
             The training targets. They must be finite numbers.
         groups : array-like of shape (n,)
@@ -356,11 +399,14 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             If an input is a sparse matrix.
         ValueError
             If X, y, or groups is invalid, as described in check_features,
-            check_targets, and check_groups, if the validation rows are
-            invalid, are passed without early stopping, or cannot be split off
-            from X, or if a constraint does not fit the data.
+            learn_categories, check_targets, and check_groups, if the
+            validation rows are invalid, are passed without early stopping, or
+            cannot be split off from X, or if categorical_features or a
+            constraint does not fit the data.
         """
-        X = check_features(X)
+        X, categories = check_training_features(
+            X, self.categorical_features, self.max_bins
+        )
         y = check_targets(y, len(X), self.task)
         groups = check_groups(groups, len(X))
         n_features = X.shape[1]
@@ -374,10 +420,12 @@ class GPBoostRegressor(BaseHistGradientBoosting):
                     "X_val, y_val, and groups_val are used only for early stopping, which is off. Set early_stopping "
                     "to turn it on."
                 )
-            X_val, y_val = check_validation_data(X_val, y_val, X, y, self.task)
+            X_val, y_val = check_validation_data(
+                X_val, y_val, X, y, self.task, categories
+            )
             if groups_val is not None:
                 groups_val = check_groups(
-                    groups_val, len(X_val), np.unique(groups), name="groups_val"
+                    groups_val, len(X_val), unique_labels(groups)[0], name="groups_val"
                 )
             validation = (X_val, y_val, groups_val)
         elif self._stops_early(len(X), False):
@@ -386,7 +434,12 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             )
             validation = (X[held_out], y[held_out], groups[held_out])
             X, y, groups = X[train], y[train], groups[train]
-        bin_thresholds = compute_bin_thresholds(X, self.max_bins, rng)
+        bin_thresholds = compute_bin_thresholds(
+            X,
+            self.max_bins,
+            rng,
+            categorical_mask(self.categorical_features, n_features),
+        )
         if self.max_features < 1.0:
             ranks = draw_feature_ranks(rng, self.max_iter, 2 * n_leaves - 1, n_features)
         else:
@@ -394,9 +447,13 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             ranks = np.broadcast_to(
                 np.arange(n_features), (self.max_iter, 2 * n_leaves - 1, n_features)
             )
-        return self._fit_with_draws(X, y, groups, bin_thresholds, ranks, validation)
+        return self._fit_with_draws(
+            X, y, groups, bin_thresholds, ranks, validation, categories
+        )
 
-    def _fit_with_draws(self, X, y, groups, bin_thresholds, ranks, validation=None):
+    def _fit_with_draws(
+        self, X, y, groups, bin_thresholds, ranks, validation=None, categories=None
+    ):
         """Fit every iteration with the given bins and feature ranks, and return self.
 
         fit calls this method with bins and ranks that it computed itself.
@@ -405,7 +462,8 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         Parameters
         ----------
         X : array of shape (n, F)
-            The training features.
+            The training features, with codes in the columns of the
+            categorical features, as in check_features.
         y : array of shape (n,)
             The training targets.
         groups : array of shape (n,)
@@ -417,6 +475,9 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         validation : tuple of (array, array, array or None) or None, default None
             The features, the targets, and the group labels of the validation
             rows. Early stopping is on when it is not None.
+        categories : list of (array or None) or None, default None
+            The categories of each feature, or None when every feature is
+            numerical.
 
         Returns
         -------
@@ -429,21 +490,28 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             If monotonic_cst is a dict.
         ValueError
             If the monotonic or interaction constraints do not fit the
-            features.
+            features, or if a categorical feature has a monotonic constraint.
         """
         X = np.asarray(X, dtype=pytensor.config.floatX)
         y = np.asarray(y, dtype=pytensor.config.floatX)
         groups = np.asarray(groups)
         n_features = X.shape[1]
-        self.groups_, codes = np.unique(groups, return_inverse=True)
+        monotonic_cst = monotonic_vector(self.monotonic_cst, n_features)
+        interaction_groups = interaction_matrix(self.interaction_cst, n_features)
+        has_categories = categories is not None
+        n_categories = category_counts(
+            categories if has_categories else [None] * n_features, monotonic_cst
+        )
+        self.groups_, codes = unique_labels(groups)
         self.n_features_per_split_ = features_per_split(self.max_features, n_features)
         self.n_leaves_, depth_limit = self._tree_size()
         stops_early = validation is not None
-        if getattr(self, "_compiled_setup", None) != stops_early:
-            self._compile(stops_early)
+        setup = (stops_early, has_categories)
+        if getattr(self, "_compiled_setup", None) != setup:
+            self._compile(*setup)
         self.bin_thresholds_ = np.asarray(bin_thresholds, dtype=pytensor.config.floatX)
         inputs = [
-            bin_features(X, self.bin_thresholds_),
+            bin_mixed_features(X, self.bin_thresholds_, n_categories),
             y,
             codes.astype("int64"),
             len(self.groups_),
@@ -456,9 +524,11 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             self.n_leaves_,
             depth_limit,
             self.n_variance_steps,
-            monotonic_vector(self.monotonic_cst, n_features),
-            interaction_matrix(self.interaction_cst, n_features),
+            monotonic_cst,
+            interaction_groups,
         ]
+        if has_categories:
+            inputs.append(n_categories)
         if stops_early:
             X_val, y_val, groups_val = validation
             index, known = self._group_index(groups_val, len(X_val))
@@ -471,6 +541,10 @@ class GPBoostRegressor(BaseHistGradientBoosting):
                 self.tol,
             ]
         outputs = self._fit_function(*inputs)
+        self.categories_ = categories
+        left_categories = None
+        if has_categories:
+            *outputs, left_categories = outputs
         if stops_early:
             *outputs, self.validation_loss_, best_iteration = outputs
             self.best_iteration_ = int(best_iteration)
@@ -497,6 +571,9 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             self.depths_,
             self.variances_,
         ) = (array[: self.n_iter_] for array in per_iteration)
+        self.left_categories_ = (
+            left_categories[: self.n_iter_] if has_categories else None
+        )
         self.init_ = float(init)
         self.noise_variance_, self.group_variance_ = (
             float(v) for v in self.variances_[-1]
@@ -532,9 +609,8 @@ class GPBoostRegressor(BaseHistGradientBoosting):
         if groups is None:
             return np.zeros(n_rows, dtype=int), np.zeros(n_rows, dtype=bool)
         groups = check_groups(groups, n_rows, self.groups_)
-        index = np.searchsorted(self.groups_, groups)
-        index = np.minimum(index, len(self.groups_) - 1)
-        known = self.groups_[index] == groups
+        index = label_positions(groups, self.groups_)
+        known = index >= 0
         return np.where(known, index, 0), known
 
     def predict_fixed(self, X):
@@ -570,6 +646,7 @@ class GPBoostRegressor(BaseHistGradientBoosting):
             self.left_children_,
             self.values_,
             n_steps,
+            *self._categorical_inputs(),
         )
 
     def predict(self, X, groups=None, return_std=False):

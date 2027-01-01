@@ -12,9 +12,11 @@ from numbers import Number
 import numpy as np
 import pytensor
 
+from ._labels import drop_repeated_labels, label_positions
 
-def check_features(X, n_features=None, name="X"):
-    """Check a feature matrix, and return it as an array of floats.
+
+def check_table(X, n_features=None, name="X", allow_text=False):
+    """Check the shape of a feature matrix, and return it as an array of any type.
 
     Parameters
     ----------
@@ -26,36 +28,140 @@ def check_features(X, n_features=None, name="X"):
         of new rows to predict may be empty.
     name : str, default "X"
         The name of the matrix for the error messages.
+    allow_text : bool, default False
+        Whether a list of rows may mix numbers and strings, which
+        categorical features need. NumPy turns such a list into an array of
+        strings, which would also turn the numbers into text. With
+        allow_text, the array holds Python objects instead.
 
     Returns
     -------
-    X : array of shape (n, F) with dtype floatX
-        The checked features.
+    X : array of shape (n, F)
+        The features.
 
     Raises
     ------
     TypeError
         If X is a sparse matrix.
     ValueError
-        If X does not have two axes, holds anything other than finite
-        numbers, or has the wrong number of rows or features.
+        If X does not have two axes, or has the wrong number of rows or
+        features.
     """
-    X = _as_array(X, name)
-    if X.ndim != 2:
+    array = _as_array(X, name)
+    if allow_text and array.dtype.kind in "US" and not isinstance(X, np.ndarray):
+        array = np.asarray(X, dtype=object)
+    if array.ndim != 2:
         raise ValueError(
-            f"{name} must have two axes, one row per sample and one column per feature, but it has {X.ndim}. Use "
+            f"{name} must have two axes, one row per sample and one column per feature, but it has {array.ndim}. Use "
             f"{name}.reshape(-1, 1) for a single feature, or {name}.reshape(1, -1) for a single sample."
         )
     if n_features is None:
-        if 0 in X.shape:
+        if 0 in array.shape:
             raise ValueError(
-                f"{name} must have at least one row and one feature, but its shape is {X.shape}."
+                f"{name} must have at least one row and one feature, but its shape is {array.shape}."
             )
-    elif X.shape[1] != n_features:
+    elif array.shape[1] != n_features:
         raise ValueError(
-            f"{name} has {X.shape[1]} features, but the estimator was fitted with {n_features} features."
+            f"{name} has {array.shape[1]} features, but the estimator was fitted with {n_features} features."
         )
-    return _as_finite_floats(X, name)
+    return array
+
+
+def check_features(X, n_features=None, name="X", categories=None):
+    """Check a feature matrix, and return it as an array of floats.
+
+    Parameters
+    ----------
+    X : array-like of shape (n, F)
+        The features, with one row per sample.
+    n_features : int or None, default None
+        The number of features that fit saw, as in check_table.
+    name : str, default "X"
+        The name of the matrix for the error messages.
+    categories : list of (array or None) or None, default None
+        The categories of each feature from learn_categories, with None for a
+        numerical feature. None in place of the list means that every feature
+        is numerical.
+
+    Returns
+    -------
+    X : array of shape (n, F) with dtype floatX
+        The checked features. The column of a categorical feature holds the
+        position of each row's category in the feature's categories. A
+        category that is not among them gets the number of categories of the
+        feature with the most categories, which is not the position of any
+        category.
+
+    Raises
+    ------
+    TypeError
+        If X is a sparse matrix.
+    ValueError
+        If X does not have two axes, has the wrong number of rows or features,
+        or holds a numerical feature with anything other than finite numbers,
+        or if a categorical feature is invalid, as described in
+        learn_categories, or holds strings while fit saw numbers, or the
+        other way around.
+    """
+    array = check_table(X, n_features, name, allow_text=categories is not None)
+    if categories is None:
+        return _as_finite_floats(array, name)
+
+    is_categorical = np.array([known is not None for known in categories])
+    encoded = np.empty(array.shape, dtype=pytensor.config.floatX)
+    if not is_categorical.all():
+        if array.dtype.kind in "UST":
+            raise ValueError(
+                f"{name} is an array of strings, so its numerical features are text as well. To mix numbers and "
+                "strings, pass a table, a list of rows, or a NumPy array with dtype=object."
+            )
+        encoded[:, ~is_categorical] = _as_finite_floats(array[:, ~is_categorical], name)
+    unknown = max(len(known) for known in categories if known is not None)
+    for f in np.flatnonzero(is_categorical):
+        encoded[:, f] = _category_codes(
+            array[:, f], categories[f], unknown, f"feature {f} of {name}"
+        )
+    return encoded
+
+
+def learn_categories(X, is_categorical, max_categories, name="X"):
+    """Find the categories of every categorical feature of the training rows.
+
+    Parameters
+    ----------
+    X : array of shape (n, F)
+        The training features from check_table.
+    is_categorical : bool array of shape (F,)
+        True for every categorical feature.
+    max_categories : int
+        The largest number of categories of a feature.
+    name : str, default "X"
+        The name of the matrix for the error messages.
+
+    Returns
+    -------
+    categories : list of (array or None)
+        The sorted categories of each categorical feature, and None for each
+        numerical feature.
+
+    Raises
+    ------
+    ValueError
+        If a categorical feature has a missing value, has categories that
+        cannot be sorted together, or has more than max_categories
+        categories.
+    """
+    categories = [None] * X.shape[1]
+    for f in np.flatnonzero(is_categorical):
+        known = np.unique(_distinct_labels(X[:, f], f"feature {f} of {name}"))
+        if len(known) > max_categories:
+            raise ValueError(
+                f"The categorical feature {f} of {name} has {len(known)} categories, but max_bins allows at most "
+                f"{max_categories}. Merge its rare categories, or leave the feature out of categorical_features if "
+                "its values are ordered numbers."
+            )
+        categories[f] = known
+    return categories
 
 
 def check_targets(y, n_rows, task, name="y"):
@@ -89,7 +195,8 @@ def check_targets(y, n_rows, task, name="y"):
     _check_one_entry_per_row(y, name, "value", n_rows)
     if task == "regression":
         return _as_finite_floats(y, name)
-    _check_labels(y, name)
+    # Only the checks of this function matter here, so its result is not used.
+    _distinct_labels(y, name)
     # Fractions almost always mean that a regression target was passed to a classifier, which would then make a
     # class of every distinct number.
     if y.dtype.kind == "f" and not (np.isfinite(y) & (y == np.floor(y))).all():
@@ -129,10 +236,10 @@ def check_groups(groups, n_rows, fitted_groups=None, name="groups"):
     """
     groups = _as_array(groups, name)
     _check_one_entry_per_row(groups, name, "label", n_rows)
-    _check_labels(groups, name)
+    labels = _distinct_labels(groups, name)
     if fitted_groups is not None and len(groups) > 0:
         # The number 1 and the string "1" are never equal, so every row would silently count as part of a new group.
-        new, fitted = _label_family(groups), _label_family(fitted_groups)
+        new, fitted = _label_family(labels), _label_family(fitted_groups)
         if new is not None and fitted is not None and new != fitted:
             raise ValueError(
                 f"{name} holds {new}, but the group labels passed to fit were {fitted}."
@@ -140,7 +247,7 @@ def check_groups(groups, n_rows, fitted_groups=None, name="groups"):
     return groups
 
 
-def check_validation_data(X_val, y_val, X, y, task):
+def check_validation_data(X_val, y_val, X, y, task, categories=None):
     """Check the validation data that a user passes for early stopping.
 
     Parameters
@@ -155,6 +262,8 @@ def check_validation_data(X_val, y_val, X, y, task):
         The checked training targets.
     task : {"regression", "classification"}
         The kind of model that is being fitted.
+    categories : list of (array or None) or None, default None
+        The categories of each feature, as in check_features.
 
     Returns
     -------
@@ -176,11 +285,12 @@ def check_validation_data(X_val, y_val, X, y, task):
         raise ValueError(
             "X_val and y_val must be passed together, but one of them is missing."
         )
-    X_val = check_features(X_val, name="X_val")
+    X_val = check_table(X_val, name="X_val", allow_text=categories is not None)
     if X_val.shape[1] != X.shape[1]:
         raise ValueError(
             f"X_val has {X_val.shape[1]} features, but the training data has {X.shape[1]} features."
         )
+    X_val = check_features(X_val, name="X_val", categories=categories)
     y_val = check_targets(y_val, len(X_val), task, name="y_val")
     if task == "classification":
         # Python's sets compare numbers and strings without an error, unlike NumPy's sorted arrays.
@@ -198,7 +308,9 @@ def check_new_features(estimator, X):
     Parameters
     ----------
     estimator : object
-        The estimator. Its fit method sets n_features_in_ last.
+        The estimator. Its fit method sets n_features_in_ last. An estimator
+        that supports categorical features keeps their categories in
+        categories_, which is None when it was fitted without any.
     X : array-like of shape (n, F)
         The rows to predict.
 
@@ -220,7 +332,11 @@ def check_new_features(estimator, X):
         raise RuntimeError(
             f"This {type(estimator).__name__} is not fitted yet. Call fit before making predictions."
         )
-    return check_features(X, estimator.n_features_in_)
+    return check_features(
+        X,
+        estimator.n_features_in_,
+        categories=getattr(estimator, "categories_", None),
+    )
 
 
 def _as_array(values, name):
@@ -304,6 +420,79 @@ def _as_finite_floats(array, name):
     return floats
 
 
+def _category_codes(column, known, unknown, name):
+    """Replace every category of a column by its position among the known categories.
+
+    Parameters
+    ----------
+    column : array of shape (n,)
+        The category of each row.
+    known : array of shape (n_categories,)
+        The sorted categories that fit saw.
+    unknown : int
+        The code of a category that fit never saw.
+    name : str
+        The name of the column for the error messages.
+
+    Returns
+    -------
+    codes : int array of shape (n,)
+        The position of each category in known, or unknown.
+
+    Raises
+    ------
+    ValueError
+        If a category is missing or cannot be sorted together with the
+        others, or if the categories are strings while fit saw numbers, or the
+        other way around.
+    """
+    if len(column) == 0:
+        return np.zeros(0, dtype="int64")
+    labels = _distinct_labels(column, name)
+    # The number 1 and the string "1" are never equal, so every row would silently count as an unknown category.
+    new, fitted = _label_family(labels), _label_family(known)
+    if new is not None and fitted is not None and new != fitted:
+        raise ValueError(
+            f"{name} holds {new}, but its categories in the training data were {fitted}."
+        )
+    codes = label_positions(column, known)
+    return np.where(codes < 0, unknown, codes)
+
+
+def _distinct_labels(labels, name):
+    """Check labels, and drop the repeated ones if they are Python objects.
+
+    Dropping them first makes the checks fast, as the module _labels
+    explains.
+
+    Parameters
+    ----------
+    labels : array of shape (n,)
+        The class labels, the group labels, or the categories of a feature.
+    name : str
+        The name of the input for the error messages.
+
+    Returns
+    -------
+    labels : array of shape (m,)
+        The output of drop_repeated_labels.
+
+    Raises
+    ------
+    ValueError
+        If a label is missing or cannot be used as a label, or if two labels
+        cannot be compared.
+    """
+    try:
+        labels = drop_repeated_labels(labels)
+    except TypeError as error:
+        raise ValueError(
+            f"{name} holds values that cannot be labels: {error}"
+        ) from error
+    _check_labels(labels, name)
+    return labels
+
+
 def _check_one_entry_per_row(array, name, entry, n_rows):
     """Check that an array has one axis and one entry for each row of X.
 
@@ -341,7 +530,7 @@ def _check_labels(labels, name):
     Parameters
     ----------
     labels : array of shape (n,)
-        The class labels or the group labels.
+        The labels, without repeated ones if they are Python objects.
     name : str
         The name of the input for the error messages.
 

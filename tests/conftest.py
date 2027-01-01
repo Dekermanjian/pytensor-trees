@@ -18,9 +18,9 @@ def fit_shared():
     """Return a function that refits a shared estimator of a given class with given settings.
 
     The function keeps one estimator for each combination of estimator class, max_depth, kind of split search, number
-    of classes, and use of early stopping, because together they decide the structure of the compiled graphs. Before each fit, the kept
-    estimator receives every setting of a new estimator built from the given settings. No setting of an earlier test
-    therefore carries over to a later one.
+    of classes, use of early stopping, and use of categorical features, because together they decide the structure of
+    the compiled graphs. Before each fit, the kept estimator receives every setting of a new estimator built from the
+    given settings. No setting of an earlier test therefore carries over to a later one.
 
     A later call can refit the same object that an earlier call returned. A test that compares two fits with the same
     structure must therefore copy the arrays of the first fit before it makes the second.
@@ -67,6 +67,7 @@ def fit_shared():
             new.max_bins is None,
             n_classes,
             stops_early,
+            getattr(new, "categorical_features", None) is not None,
         )
         model = shared.setdefault(key, new)
         # The new estimator holds only settings, so copying its attributes replaces every setting and keeps the

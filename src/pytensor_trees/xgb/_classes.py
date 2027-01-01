@@ -5,7 +5,9 @@ compiles them with pytensor.function, and reuses the compiled functions for ever
 random numbers for subsample and colsample_bynode are drawn in NumPy by fit and passed to the compiled fitting
 function as inputs, and so are the learning rate and the four regularization settings. With the optional setting
 max_bins, the bins are also computed in NumPy, once for the whole model. With the optional setting
-early_stopping_rounds, the fitting function also takes validation rows and stops when their metric stops improving.
+early_stopping_rounds, the fitting function also takes validation rows and stops when their metric stops improving. With
+the optional setting categorical_features, fit replaces the categories by codes, and both functions also take the
+number of categories of each feature.
 """
 
 import numpy as np
@@ -13,15 +15,16 @@ import pytensor
 import pytensor.tensor as pt
 
 from .._early_stopping import check_patience, encode_validation_targets
-from .._validation import (
-    check_features,
-    check_new_features,
-    check_targets,
-    check_validation_data,
-)
+from .._validation import check_new_features, check_targets, check_validation_data
 from ..boosting._losses import encode_boosting_targets
 from ..forest._sampling import draw_feature_ranks
-from ..tree._binning import bin_features, compute_bin_edges
+from ..hist._categories import (
+    bin_mixed_features,
+    category_counts,
+    check_categorical_features,
+    check_training_features,
+)
+from ..tree._binning import compute_bin_edges
 from ._builder import build_xgb_fit_graph, build_xgb_predict_graph
 from ._sampling import draw_row_weights, features_per_node
 
@@ -82,6 +85,30 @@ class BaseXGBoost:
         after each round. The training ends when P rounds in a row have not
         lowered the best metric so far, and the trees after the best round are
         dropped.
+    categorical_features : array-like of bool, array-like of int, or None, default None
+        The features whose values are categories without an order, given as
+        one boolean per feature or as feature indices. It takes the place of
+        XGBoost's settings enable_categorical and feature_types, and it needs
+        the binned split search, so max_bins must be set. The categories may
+        be numbers or strings, and a feature may have at most max_bins of
+        them. A split sends a set of categories to the right child, chosen by
+        the rules of XGBoost's histogram method. A category that fit never saw
+        goes to the left child, as in XGBoost. To mix numbers and
+        strings, pass X as a table, as a list of rows, or as a NumPy array
+        with dtype=object.
+    max_cat_to_onehot : int, default 4
+        A categorical feature with fewer categories than this number is split
+        by separating a single category from all others. For any other
+        feature, a split may send any number of categories to either side, up
+        to the limit max_cat_threshold. With 1, no feature is split one
+        category at a time. It must be at least 1, and it matters only with
+        categorical_features.
+    max_cat_threshold : int, default 64
+        For a categorical feature that is not split one category at a time,
+        one of the two sides of a split must receive fewer categories than
+        this number. A smaller number can reduce overfitting on features with
+        many categories, and with 1, such features are never split. It must be
+        at least 1, and it matters only with categorical_features.
 
     Attributes set by fit
     ---------------------
@@ -102,7 +129,17 @@ class BaseXGBoost:
         Entry [s, k] holds the split features of tree k of round s in heap
         order.
     thresholds_ : float array of shape (n_estimators_, K, 2**max_depth - 1)
-        The thresholds of every tree in heap order.
+        The thresholds of every tree in heap order. A node without a split,
+        and a node that splits on a categorical feature, has +inf.
+    categories_ : list of (array or None), or None
+        The sorted categories of each categorical feature, and None for each
+        numerical feature. It is None without categorical features.
+    left_categories_ : bool array of shape (n_estimators_, K, 2**max_depth - 1, Q + 1) or None
+        Entry [s, k, i, q] is True when node i splits on a categorical feature
+        f and sends the category categories_[f][q] to its left child. Q is the
+        largest number of categories of any feature. The last entry of each
+        node stands for a category that fit never saw. It is None without
+        categorical features.
     gains_ : float32 array of shape (n_estimators_, K, 2**max_depth - 1)
         The gain of every split, or 0 for a node without a split.
     leaf_values_ : float array of shape (n_estimators_, K, 2**max_depth)
@@ -124,7 +161,8 @@ class BaseXGBoost:
         The number of features seen by fit.
     bin_edges_ : float array of shape (max_bins, F)
         The bin edges from compute_bin_edges. It is set only when max_bins is
-        not None.
+        not None. The edges of a categorical feature are the codes of its
+        categories, and no split uses them as thresholds.
     """
 
     task = None
@@ -143,6 +181,9 @@ class BaseXGBoost:
         random_state=None,
         max_bins=None,
         early_stopping_rounds=None,
+        categorical_features=None,
+        max_cat_to_onehot=4,
+        max_cat_threshold=64,
     ):
         """Store the settings. Nothing is compiled until fit is called."""
         if int(n_estimators) < 1:
@@ -159,6 +200,10 @@ class BaseXGBoost:
         ]:
             if not float(value) >= 0:
                 raise ValueError(f"{name} must be at least 0.")
+        if int(max_cat_to_onehot) < 1:
+            raise ValueError("max_cat_to_onehot must be at least 1.")
+        if int(max_cat_threshold) < 1:
+            raise ValueError("max_cat_threshold must be at least 1.")
         if not 0.0 < float(subsample) <= 1.0:
             raise ValueError("subsample must be greater than 0 and at most 1.")
         if not 0.0 < float(colsample_bynode) <= 1.0:
@@ -181,8 +226,26 @@ class BaseXGBoost:
         self.early_stopping_rounds = check_patience(
             "early_stopping_rounds", early_stopping_rounds, optional=True
         )
+        self.categorical_features = check_categorical_features(categorical_features)
+        self.max_cat_to_onehot = int(max_cat_to_onehot)
+        self.max_cat_threshold = int(max_cat_threshold)
+        self._check_split_search()
 
-    def _compile(self, loss, stops_early=False):
+    def _check_split_search(self):
+        """Check that a model with categorical features uses the binned split search.
+
+        Raises
+        ------
+        ValueError
+            If categorical_features is set and max_bins is None.
+        """
+        if self.categorical_features is not None and self.max_bins is None:
+            raise ValueError(
+                "categorical_features needs the binned split search, so max_bins must be set as well, for example to "
+                "256. The exact split search does not support categorical features, and neither does XGBoost's."
+            )
+
+    def _compile(self, loss, stops_early=False, has_categories=False):
         """Build the fitting and prediction graphs for the given loss and compile them.
 
         The compiled functions are stored as self._fit_function and
@@ -190,6 +253,11 @@ class BaseXGBoost:
         the binned features and the bin edges as inputs. With early stopping,
         it also takes the validation rows and early_stopping_rounds, and it
         also returns the validation metric of every round and the best round.
+        With categorical features, both functions also take the number of
+        categories of each feature, and the fitting function takes
+        max_cat_to_onehot and max_cat_threshold. The fitting function then
+        returns the sets of categories that the splits send to the left, and
+        the prediction function takes them.
 
         Parameters
         ----------
@@ -198,6 +266,9 @@ class BaseXGBoost:
         stops_early : bool, default False
             Whether the fitting graph stops early. A graph without early
             stopping does no extra work.
+        has_categories : bool, default False
+            Whether some feature is categorical. A graph without categorical
+            features does no extra work.
         """
         X = pt.matrix("X")
         Y = pt.matrix("Y")
@@ -219,6 +290,11 @@ class BaseXGBoost:
         if self.max_bins is not None:
             optional["X_binned"] = pt.lmatrix("X_binned")
             optional["bin_edges"] = pt.matrix("bin_edges")
+        n_categories = pt.lvector("n_categories")
+        if has_categories:
+            optional["max_cat_to_onehot"] = pt.lscalar("max_cat_to_onehot")
+            optional["max_cat_threshold"] = pt.lscalar("max_cat_threshold")
+            optional["n_categories"] = n_categories
         if stops_early:
             optional["X_val"] = pt.matrix("X_val")
             optional["Y_val"] = pt.matrix("Y_val")
@@ -234,6 +310,8 @@ class BaseXGBoost:
         ]
         if stops_early:
             outputs += [graph["validation_metric"], graph["best_iteration"]]
+        if has_categories:
+            outputs.append(graph["left_categories"])
         self._fit_function = pytensor.function(
             inputs + list(optional.values()), outputs
         )
@@ -243,21 +321,36 @@ class BaseXGBoost:
         features = pt.ltensor3("features")
         thresholds = pt.tensor3("thresholds")
         leaf_values = pt.tensor3("leaf_values")
+        categorical = []
+        if has_categories:
+            left_categories = pt.tensor(
+                "left_categories", dtype="bool", shape=(None, None, None, None)
+            )
+            categorical = [left_categories, n_categories]
         raw, values = build_xgb_predict_graph(
-            X_new, init, features, thresholds, leaf_values, loss, self.max_depth
+            X_new,
+            init,
+            features,
+            thresholds,
+            leaf_values,
+            loss,
+            self.max_depth,
+            *categorical,
         )
         self._predict_function = pytensor.function(
-            [X_new, init, features, thresholds, leaf_values], [raw, values]
+            [X_new, init, features, thresholds, leaf_values, *categorical],
+            [raw, values],
         )
 
-        # The depth, the kind of split search, the loss, and the use of early stopping are recorded, so that fit can
-        # recompile if any of them changes later. The other settings are inputs of the compiled functions, so they
-        # can change freely.
+        # The depth, the kind of split search, the loss, and the use of early stopping and of categorical features are
+        # recorded, so that fit can recompile if any of them changes later. The other settings are inputs of the
+        # compiled functions, so they can change freely.
         self._compiled_setup = (
             self.max_depth,
             self.max_bins is not None,
             loss,
             stops_early,
+            has_categories,
         )
 
     def fit(self, X, y, eval_set=None):
@@ -266,7 +359,9 @@ class BaseXGBoost:
         Parameters
         ----------
         X : array-like of shape (n, F)
-            The training features. They must be finite numbers.
+            The training features. The numerical features must be finite
+            numbers. The categorical features may hold numbers or strings, and
+            none may be missing.
         y : array-like of shape (n,)
             The training targets. They are finite numbers for regression, and
             sortable labels for classification.
@@ -287,14 +382,19 @@ class BaseXGBoost:
         TypeError
             If X, y, X_val, or y_val is a sparse matrix.
         ValueError
-            If X or y is invalid, as described in check_features and
+            If X or y is invalid, as described in check_training_features and
             check_targets, if the validation rows cannot be used, as described
-            in check_validation_data, or if only one of eval_set and
-            early_stopping_rounds is set.
+            in check_validation_data, if only one of eval_set and
+            early_stopping_rounds is set, or if categorical_features is set
+            without max_bins.
         """
-        X = check_features(X)
+        # The settings are checked again here, because they may have been changed after __init__.
+        self._check_split_search()
+        X, categories = check_training_features(
+            X, self.categorical_features, self.max_bins
+        )
         y = check_targets(y, len(X), self.task)
-        validation = self._check_eval_set(eval_set, X, y)
+        validation = self._check_eval_set(eval_set, X, y, categories)
         n_rows, n_features = X.shape
         # The number of trees per round depends on the number of classes, which the target matrix reveals.
         n_trees = encode_boosting_targets(y, self.task)[0].shape[1]
@@ -313,9 +413,9 @@ class BaseXGBoost:
         ranks = ranks.reshape(
             self.n_estimators, n_trees, 2**self.max_depth - 1, n_features
         )
-        return self._fit_with_draws(X, y, weights, ranks, validation)
+        return self._fit_with_draws(X, y, weights, ranks, validation, categories)
 
-    def _check_eval_set(self, eval_set, X, y):
+    def _check_eval_set(self, eval_set, X, y, categories=None):
         """Check the argument eval_set of fit, and return its validation rows.
 
         Parameters
@@ -326,6 +426,9 @@ class BaseXGBoost:
             The checked training features.
         y : array of shape (n,)
             The checked training targets.
+        categories : list of (array or None) or None, default None
+            The categories of each feature, or None when every feature is
+            numerical.
 
         Returns
         -------
@@ -360,9 +463,9 @@ class BaseXGBoost:
             raise ValueError(
                 "eval_set must be a list with exactly one pair, [(X_val, y_val)]."
             )
-        return check_validation_data(*eval_set[0], X, y, self.task)
+        return check_validation_data(*eval_set[0], X, y, self.task, categories)
 
-    def _fit_with_draws(self, X, y, weights, ranks, validation=None):
+    def _fit_with_draws(self, X, y, weights, ranks, validation=None, categories=None):
         """Fit every round with the given random numbers, and return self.
 
         fit calls this method with numbers drawn from random_state. Calling it
@@ -371,7 +474,8 @@ class BaseXGBoost:
         Parameters
         ----------
         X : array of shape (n, F)
-            The training features.
+            The training features, with codes in the columns of the
+            categorical features, as in check_features.
         y : array of shape (n,)
             The training targets.
         weights : float array of shape (n_estimators, K, n)
@@ -381,6 +485,9 @@ class BaseXGBoost:
         validation : tuple of (array, array) or None, default None
             The features and the targets of the validation rows. Early
             stopping is on when it is not None.
+        categories : list of (array or None) or None, default None
+            The categories of each feature, or None when every feature is
+            numerical.
 
         Returns
         -------
@@ -399,13 +506,15 @@ class BaseXGBoost:
         self.loss_ = loss
         self.n_node_features_ = features_per_node(self.colsample_bynode, X.shape[1])
         stops_early = validation is not None
+        has_categories = categories is not None
         if getattr(self, "_compiled_setup", None) != (
             self.max_depth,
             self.max_bins is not None,
             loss,
             stops_early,
+            has_categories,
         ):
-            self._compile(loss, stops_early)
+            self._compile(loss, stops_early, has_categories)
         weights = np.asarray(weights, dtype=pytensor.config.floatX)
         ranks = np.asarray(ranks, dtype="int64")
         settings = [
@@ -418,8 +527,12 @@ class BaseXGBoost:
         inputs = [X, Y, weights, ranks, self.n_node_features_, *settings]
         if self.max_bins is not None:
             # The bins depend only on X, so one set of bins serves every tree.
+            n_categories = category_counts(categories or [None] * X.shape[1])
             self.bin_edges_ = compute_bin_edges(X, self.max_bins)
-            inputs += [bin_features(X, self.bin_edges_), self.bin_edges_]
+            X_binned = bin_mixed_features(X, self.bin_edges_, n_categories)
+            inputs += [X_binned, self.bin_edges_]
+            if has_categories:
+                inputs += [self.max_cat_to_onehot, self.max_cat_threshold, n_categories]
         if stops_early:
             X_val, y_val = validation
             inputs += [
@@ -434,11 +547,12 @@ class BaseXGBoost:
             gains,
             leaf_values,
             self.train_score_,
-            *validation_outputs,
+            *optional_outputs,
         ) = self._fit_function(*inputs)
+        left_categories = optional_outputs.pop() if has_categories else None
         if stops_early:
-            self.validation_score_ = validation_outputs[0]
-            self.best_iteration_ = int(validation_outputs[1])
+            self.validation_score_ = optional_outputs[0]
+            self.best_iteration_ = int(optional_outputs[1])
             self.best_score_ = float(self.validation_score_[self.best_iteration_])
             self.n_estimators_ = self.best_iteration_ + 1
         else:
@@ -449,6 +563,10 @@ class BaseXGBoost:
         self.thresholds_ = thresholds[: self.n_estimators_]
         self.gains_ = gains[: self.n_estimators_]
         self.leaf_values_ = leaf_values[: self.n_estimators_]
+        self.left_categories_ = (
+            left_categories[: self.n_estimators_] if has_categories else None
+        )
+        self.categories_ = categories
         self.n_features_in_ = X.shape[1]
         return self
 
@@ -458,7 +576,7 @@ class BaseXGBoost:
         Parameters
         ----------
         X : array-like of shape (n, F)
-            The rows to predict. They must be finite numbers.
+            The rows to predict, in the form that fit takes.
 
         Returns
         -------
@@ -478,9 +596,10 @@ class BaseXGBoost:
             If X is invalid or does not have the features that fit saw.
         """
         X = check_new_features(self, X)
-        raw, values = self._predict_function(
-            X, self.init_, self.features_, self.thresholds_, self.leaf_values_
-        )
+        inputs = [X, self.init_, self.features_, self.thresholds_, self.leaf_values_]
+        if self.categories_ is not None:
+            inputs += [self.left_categories_, category_counts(self.categories_)]
+        raw, values = self._predict_function(*inputs)
         return raw, values
 
 

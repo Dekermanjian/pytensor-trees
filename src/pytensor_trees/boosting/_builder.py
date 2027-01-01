@@ -542,7 +542,16 @@ def build_boosting_fit_graph(
 
 
 def build_boosting_predict_graph(
-    X, init, features, thresholds, leaf_values, learning_rate, loss, max_depth
+    X,
+    init,
+    features,
+    thresholds,
+    leaf_values,
+    learning_rate,
+    loss,
+    max_depth,
+    left_categories=None,
+    n_categories=None,
 ):
     """Build the symbolic graph that predicts with a fitted gradient-boosted model.
 
@@ -564,6 +573,12 @@ def build_boosting_predict_graph(
         The name of the loss.
     max_depth : int
         The depth of every tree.
+    left_categories : bool tensor of shape (S, K, 2**max_depth - 1, Q + 1) or None, default None
+        The sets of categories of every tree, as in route_to_children. The
+        subpackage xgb passes them for models with categorical features.
+    n_categories : int tensor of shape (F,) or None, default None
+        The number of categories of each feature, as in route_to_children.
+        None means that every feature is numerical.
 
     Returns
     -------
@@ -581,6 +596,13 @@ def build_boosting_predict_graph(
     leaf_values = pt.as_tensor_variable(leaf_values)
     n_stages, n_trees = features.shape[0], features.shape[1]
 
+    sequences = [
+        features.reshape((n_stages * n_trees, -1)),
+        thresholds.reshape((n_stages * n_trees, -1)),
+        leaf_values.reshape((n_stages * n_trees, -1)),
+    ]
+    non_sequences = [X]
+
     def predict_one_tree(tree_features, tree_thresholds, tree_leaf_values, X):
         """Predict with one tree, using the prediction graph of the subpackage tree."""
         # The tree's prediction graph expects a matrix of leaf values with one column per target.
@@ -588,15 +610,38 @@ def build_boosting_predict_graph(
             X, tree_features, tree_thresholds, tree_leaf_values[:, None], max_depth
         )[:, 0]
 
+    def predict_one_tree_with_categories(
+        tree_features,
+        tree_thresholds,
+        tree_leaf_values,
+        tree_left_categories,
+        X,
+        n_categories,
+    ):
+        """Predict with one tree that may split on categorical features."""
+        return build_predict_graph(
+            X,
+            tree_features,
+            tree_thresholds,
+            tree_leaf_values[:, None],
+            max_depth,
+            tree_left_categories,
+            n_categories,
+        )[:, 0]
+
+    if n_categories is not None:
+        left_categories = pt.as_tensor_variable(left_categories)
+        n_nodes, n_codes = left_categories.shape[2], left_categories.shape[3]
+        sequences.append(
+            left_categories.reshape((n_stages * n_trees, n_nodes, n_codes))
+        )
+        non_sequences.append(pt.as_tensor_variable(n_categories))
+
     # The trees of all stages are independent at prediction time, so one scan runs over all S * K of them.
     per_tree = pytensor.scan(
-        predict_one_tree,
-        sequences=[
-            features.reshape((n_stages * n_trees, -1)),
-            thresholds.reshape((n_stages * n_trees, -1)),
-            leaf_values.reshape((n_stages * n_trees, -1)),
-        ],
-        non_sequences=[X],
+        predict_one_tree if n_categories is None else predict_one_tree_with_categories,
+        sequences=sequences,
+        non_sequences=non_sequences,
         return_updates=False,
     )  # The shape is (S * K, n).
     # Row s of per_stage holds the predictions of the K trees of stage s, so its shape is (S, K, n).

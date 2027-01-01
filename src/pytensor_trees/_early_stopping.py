@@ -30,6 +30,7 @@ import numpy as np
 import pytensor
 import pytensor.tensor as pt
 
+from ._labels import label_positions, unique_labels
 from ._validation import check_validation_data
 
 
@@ -130,8 +131,9 @@ def split_validation_rows(rng, n_rows, validation_fraction, labels=None):
         n_held_out = int(np.ceil(validation_fraction * n_rows))
         held_out[rng.permutation(n_rows)[:n_held_out]] = True
     else:
-        for label in np.unique(labels):
-            members = rng.permutation(np.flatnonzero(labels == label))
+        classes, codes = unique_labels(labels)
+        for code in range(len(classes)):
+            members = rng.permutation(np.flatnonzero(codes == code))
             n_held_out = int(np.rint(validation_fraction * len(members)))
             held_out[members[: min(n_held_out, len(members) - 1)]] = True
     if held_out.all() or not held_out.any():
@@ -144,7 +146,16 @@ def split_validation_rows(rng, n_rows, validation_fraction, labels=None):
 
 
 def prepare_validation_data(
-    X, y, X_val, y_val, task, stops_early, setting, validation_fraction, rng
+    X,
+    y,
+    X_val,
+    y_val,
+    task,
+    stops_early,
+    setting,
+    validation_fraction,
+    rng,
+    categories=None,
 ):
     """Return the training rows and the validation rows of a fit.
 
@@ -172,6 +183,9 @@ def prepare_validation_data(
         rows.
     rng : numpy.random.Generator
         The source of random numbers for the split.
+    categories : list of (array or None) or None, default None
+        The categories of each feature, as in check_features. The categorical
+        features of X already hold codes, and those of X_val do not.
 
     Returns
     -------
@@ -197,7 +211,7 @@ def prepare_validation_data(
             raise ValueError(
                 f"X_val and y_val are used only for early stopping, which is off. Set {setting} to turn it on."
             )
-        return X, y, check_validation_data(X_val, y_val, X, y, task)
+        return X, y, check_validation_data(X_val, y_val, X, y, task, categories)
     if not stops_early:
         return X, y, None
     train, held_out = split_validation_rows(
@@ -229,7 +243,7 @@ def encode_validation_targets(y_val, classes):
     """
     if classes is None:
         return np.asarray(y_val, dtype=pytensor.config.floatX).reshape(-1, 1)
-    codes = np.searchsorted(classes, y_val)
+    codes = label_positions(y_val, classes)
     Y_val = np.eye(len(classes), dtype=pytensor.config.floatX)[codes]
     if len(classes) == 2:
         Y_val = np.ascontiguousarray(Y_val[:, 1:])
